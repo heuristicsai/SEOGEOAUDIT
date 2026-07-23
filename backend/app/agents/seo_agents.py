@@ -598,7 +598,17 @@ class TechnicalAgent(BaseAgent):
 
         # --- HTTPS / SSL + HSTS + no obvious mixed content ---
         hsts = bool(page.header("strict-transport-security"))  # HSTS header present?
-        mixed = "http://" in page.html and page.tls_ok  # HTTP resources on an HTTPS page?
+        # Only *sub-resources* loaded into the page count as mixed content — not
+        # anchor hrefs or the SVG xmlns="http://www.w3.org/2000/svg" namespace,
+        # which a raw "http://" in page.html substring check false-positives on.
+        insecure_resources = [
+            *page.script_urls,  # <script src>
+            *page.stylesheet_urls,  # <link rel=stylesheet href>
+            *(img.get("absolute") or img.get("src") or "" for img in page.images),  # <img src>
+        ]
+        mixed = page.tls_ok and any(
+            str(url).startswith("http://") for url in insecure_resources
+        )  # A real insecure sub-resource on an HTTPS page?
         results.append(
             scored(
                 "HTTPS / SSL",  # Parameter name
