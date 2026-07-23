@@ -188,12 +188,15 @@ def parse_into_context(ctx: PageContext) -> None:
 
     _parse_head(ctx, soup)  # Title, meta description/robots, canonical, lang, meta tags
     _parse_headings(ctx, soup)  # h1..h6 trees
-    _parse_text(ctx, soup)  # Visible text, paragraphs, word count
     _parse_links(ctx, soup)  # Internal/external links with anchors + rel
     _parse_images(ctx, soup)  # Image src/alt/dimensions/lazy
-    _parse_assets(ctx, soup)  # Script and stylesheet URLs
+    _parse_assets(ctx, soup)  # Script and stylesheet URLs (reads <script src>)
     _parse_markup_flags(ctx, soup)  # DOCTYPE, charset, meta refresh
-    _parse_jsonld(ctx, soup)  # JSON-LD structured data blocks
+    _parse_jsonld(ctx, soup)  # JSON-LD structured data blocks (reads <script ld+json>)
+    # MUST run last: _parse_text extracts <script>/<style>/<noscript>/<template>
+    # from the shared soup, so any parser that reads those tags (assets, jsonld)
+    # has to run before this point or it sees an empty tree.
+    _parse_text(ctx, soup)  # Visible text, paragraphs, word count
 
 
 def _parse_head(ctx: PageContext, soup: BeautifulSoup) -> None:
