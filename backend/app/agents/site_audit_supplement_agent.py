@@ -586,14 +586,16 @@ class SiteAuditSupplementAgent(BaseAgent):
                 not_measured(
                     "Unminified assets PSI",
                     "PSI unavailable for unminified asset check",
-                    weight=_W,
+                    DetectionMethod.PSI,
+                    "PSI unavailable.",
                 )
             )
             results.append(
                 not_measured(
                     "JS CSS total size PSI",
                     "PSI unavailable for JS/CSS size check",
-                    weight=_W,
+                    DetectionMethod.PSI,
+                    "PSI unavailable.",
                 )
             )
 
