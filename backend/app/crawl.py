@@ -622,12 +622,14 @@ def _origin_probe_status(
     """Normalize an audited-origin probe status for reporting.
 
     Bot challenges and soft-block denials (401/403/429) become STATUS_BOT_BLOCKED
-    so public-site audits do not treat Cloudflare/WAF blocks as real broken pages.
-    Real 404/410 and non-CF 5xx still pass through.
+    only when there is actual evidence of bot protection (a CF/WAF challenge body
+    or headers, or the caller's own fetch-layer evidence via `blocked=True`) so
+    public-site audits do not treat Cloudflare/WAF blocks as real broken pages.
+    A soft-block status with no such evidence is a real page error (e.g. a
+    genuinely auth-gated or rate-limited page) and passes through unchanged.
+    Real 404/410 and non-CF 5xx always pass through.
     """
     if blocked or _is_challenge_response(status_code, text, headers):
-        return STATUS_BOT_BLOCKED
-    if status_code in _BOT_SOFT_BLOCK_STATUSES:
         return STATUS_BOT_BLOCKED
     return status_code or 0
 
