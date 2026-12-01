@@ -46,9 +46,22 @@ class Settings(BaseSettings):
 
     # --- Crawl behaviour tunables (sensible defaults; override via .env) ---
     crawl_timeout_seconds: float = 20.0  # Per-request timeout for page/API fetches
+    psi_timeout_seconds: float = 90.0  # PageSpeed 4-category runs often exceed the crawl timeout
     crawl_max_internal_pages: int = 50  # Upper bound on pages pulled during the shallow internal crawl
-    crawl_user_agent: str = "SEO-GEO-Auditor/1.0 (+https://github.com/seo-geo-auditor)"  # UA sent on crawls
+    # Full SEO/GEO page audits for every sitemap URL (indexes followed; concurrency-limited).
+    enable_sitemap_full_audit: bool = True
+    sitemap_audit_max_pages: int = 100  # Cap on sitemap page URLs to fully audit
+    sitemap_audit_concurrency: int = 4  # Parallel per-page audits
+    # Browser-compatible UA by default — bare custom bot UAs are frequently Cloudflare-challenged.
+    # Identity for allowlists is also sent as header X-SEO-GEO-Auditor (see clients.build_async_client).
+    crawl_user_agent: str = (
+        "Mozilla/5.0 (compatible; SEO-GEO-Auditor/1.0; +https://github.com/seo-geo-auditor) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
     enable_playwright: bool = True  # Whether to render JS with Playwright (off => raw HTML only)
+    # Chrome TLS impersonation (curl_cffi) so Cloudflare passive bot checks allow the auditor.
+    enable_curl_cffi: bool = True
+    curl_cffi_impersonate: str = "chrome"  # Latest Chrome profile alias (not a pinned version)
 
     # Registry mapping connected domains -> { gsc_site_url, ga4_property_id }
     connected_properties_path: str = str(PROJECT_ROOT / "backend" / "connected_properties.json")

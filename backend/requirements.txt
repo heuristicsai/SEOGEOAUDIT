@@ -4,9 +4,10 @@ uvicorn[standard]==0.34.0  # ASGI server that runs the FastAPI app
 
 # --- Async HTTP + parsing ---
 httpx[http2]==0.28.1       # Async HTTP client (HTTP/2 enabled to report the negotiated protocol)
+curl_cffi>=0.13.0          # Chrome TLS/JA3 impersonation so Cloudflare allows passive fetches
 beautifulsoup4==4.12.3     # HTML parsing
 lxml==5.3.0                # Fast parser backend for BeautifulSoup
-playwright==1.49.1         # Headless browser used to render JS-heavy pages
+playwright==1.49.1         # Headless browser used to render JS-heavy pages + CF JS clearance
 
 # --- Configuration ---
 pydantic==2.10.4           # Typed models for requests, results and reports

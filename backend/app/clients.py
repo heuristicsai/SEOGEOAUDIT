@@ -17,12 +17,15 @@ from __future__ import annotations  # Forward references for typing
 
 import asyncio  # Run blocking Google SDK calls off the event loop
 import json  # Parse the JSON verdict returned by Gemini
+import logging  # PSI failures are swallowed; log the real reason
 from dataclasses import dataclass  # Bundle container
 
 import httpx  # Async HTTP client
 from openai import AsyncOpenAI  # Async client for Gemini (OpenAI-compatible) + OpenAI
 
 from app.config import Settings  # All keys/tunables come from settings
+
+_logger = logging.getLogger(__name__)
 
 
 # ============================================================================
@@ -34,11 +37,19 @@ def build_async_client(settings: Settings) -> httpx.AsyncClient:
     """Create a configured `httpx.AsyncClient` for a single audit run.
 
     The caller is responsible for closing the client (use `async with`).
+    Browser-compatible Accept headers reduce Cloudflare soft-blocks; identity is
+    carried in a dedicated header so operators can allowlist without hardcoding sites.
     """
     return httpx.AsyncClient(
         timeout=httpx.Timeout(settings.crawl_timeout_seconds),  # Apply the configured timeout
         follow_redirects=True,  # Let httpx follow redirects so we can inspect the chain
-        headers={"User-Agent": settings.crawl_user_agent},  # Identify ourselves politely
+        headers={
+            "User-Agent": settings.crawl_user_agent,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+            # Stable auditor identity for WAF allowlists (not used for bot scoring).
+            "X-SEO-GEO-Auditor": "1.0",
+        },
         http2=True,  # Enable HTTP/2 negotiation so we can report the protocol version
         limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),  # Bound concurrency
     )
@@ -189,6 +200,7 @@ class PsiClient:
     def __init__(self, client: httpx.AsyncClient, settings: Settings) -> None:
         """Store the shared HTTP client and API key."""
         self._client = client  # Shared httpx.AsyncClient
+        self._settings = settings  # PSI uses a longer timeout than the crawl client
         self._key = settings.google_api_key  # PSI uses the GOOGLE_API_KEY
         self._enabled = bool(self._key)  # Disabled without a key
 
@@ -210,13 +222,34 @@ class PsiClient:
         categories = ["performance", "accessibility", "best-practices", "seo"]
         # httpx encodes repeated keys when given a list of tuples
         query = list(params.items()) + [("category", c) for c in categories]
-        try:  # PSI can time out for slow pages
-            response = await self._client.get(_PSI_ENDPOINT, params=query)  # Issue request
-            if response.status_code != 200:  # Non-200 => treat as unavailable
-                return {}  # Degrade gracefully
-            return response.json()  # Return the parsed PSI payload
-        except Exception:  # Network/JSON errors
-            return {}  # Degrade gracefully
+        timeout = httpx.Timeout(float(self._settings.psi_timeout_seconds))
+        for attempt in range(2):  # One retry on timeout only
+            try:
+                response = await self._client.get(_PSI_ENDPOINT, params=query, timeout=timeout)
+                if response.status_code != 200:
+                    _logger.warning(
+                        "PSI %s %s failed: HTTP %s %s",
+                        strategy,
+                        url,
+                        response.status_code,
+                        response.text[:300],
+                    )
+                    return {}
+                return response.json()
+            except (httpx.TimeoutException, asyncio.TimeoutError) as exc:
+                _logger.warning(
+                    "PSI %s %s timed out (attempt %s/2): %s",
+                    strategy,
+                    url,
+                    attempt + 1,
+                    exc,
+                )
+                if attempt == 0:
+                    continue
+            except Exception as exc:
+                _logger.warning("PSI %s %s failed: %s", strategy, url, exc)
+                return {}
+        return {}
 
 
 class KnowledgeGraphClient:

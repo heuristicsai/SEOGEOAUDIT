@@ -11,6 +11,7 @@ from app.agents.base import (  # Agent framework + every shared helper
     scored,
     manual,
     not_measured,
+    not_applicable,
     llm_scored,
     audit_numeric,
     audit_score,
@@ -19,8 +20,63 @@ from app.agents.base import (  # Agent framework + every shared helper
     jsonld_types,
     type_present,
     block_mentions,
+    score_author_credentials,
+    collect_eeat_signals,
+    page_intro_text,
+    page_body_sample,
+    visible_faq_questions,
+    has_medical_disclaimer,
+    local_stat_hits,
+    is_local_service_hub,
+    is_placeholder_text,
+    expand_schema_types,
+    schema_organization_name,
+    schema_alternate_names,
+    brand_in_text,
 )
 from app.models import Confidence, DetectionMethod, Priority, ParameterResult  # Enums + result
+
+
+_VIDEO_HOSTS = ("youtube.com", "youtu.be", "vimeo.com", "wistia", "loom.com", "dailymotion")
+
+
+def _geo_has_real_video(soup) -> bool:
+    if not soup:
+        return False
+    if soup.find("video"):
+        return True
+    for iframe in soup.find_all("iframe"):
+        src = (iframe.get("src") or "").lower()
+        if any(host in src for host in _VIDEO_HOSTS):
+            return True
+    return False
+
+
+def _citation_queries(page) -> list[str]:
+    """User-intent queries from H1 / city / service — not the raw <title>."""
+    title = page.title or ""
+    h1 = " ".join((page.headings or {}).get("h1") or [])
+    queries: list[str] = []
+    match = re.search(
+        r"(.+?)\s+in\s+([A-Za-z .]+?),\s*([A-Z]{2})\b",
+        title,
+    )
+    if match:
+        service = re.sub(r"\s*\|\s*.*$", "", match.group(1)).strip()
+        city, state = match.group(2).strip(), match.group(3)
+        if service and city:
+            queries.append(f"{service} {city} {state}")
+            queries.append(f"{service} near {city}")
+    if h1 and h1.lower() not in {q.lower() for q in queries}:
+        queries.append(h1[:80])
+    seen: set[str] = set()
+    out: list[str] = []
+    for q in queries:
+        key = q.strip().lower()
+        if key and key not in seen:
+            seen.add(key)
+            out.append(q.strip())
+    return out
 
 
 # ============================================================================
@@ -41,118 +97,158 @@ class AnswerabilityAgent(BaseAgent):
         gem = ctx.clients.gemini  # Gemini client
         results: list[ParameterResult] = []  # Accumulate rows
 
-        # --- Concise top answer in the first 40-50 words (Gemini) ---
-        intro = " ".join(page.visible_text.split()[:60])  # First ~60 words of the body
+        # --- Concise top answer from H1 + body, not nav chrome ---
+        intro = page_intro_text(page, max_words=70)
+        intro_words = len(intro.split())
         results.append(
             await llm_scored(
-                "Concise top answer",  # Parameter name
-                "Direct answer in first 40-50 words",  # What to check
-                gemini=gem,  # Gemini judges directness
+                "Concise top answer",
+                "Direct answer in first 40-50 words",
+                gemini=gem,
                 signal=f"Page title: {page.title}. Intro: {intro}. "
                 "Does the opening directly answer the page's core question in ~40-50 words?",
-                fallback_meeting=len(intro.split()) >= 30,  # Heuristic: a substantive intro exists
-                fallback_detail=f"intro words={len(intro.split())}",  # Fallback evidence
+                fallback_meeting=intro_words >= 25,
+                fallback_detail=f"intro words={intro_words}",
                 recommendation="Open with a direct, self-contained answer in the first 40-50 words.",
                 priority=Priority.HIGH,
+                crawl_meeting=intro_words >= 25,
+                crawl_detail=f"intro words={intro_words}: {intro[:180]}",
             )
         )
 
-        # --- Question-phrased headings ---
-        all_headings = [h for level in ("h2", "h3") for h in page.headings.get(level, [])]  # H2/H3 texts
-        question_headings = [h for h in all_headings if self._is_question(h)]  # Question-style headings
+        # --- Question-phrased headings (include visible FAQ questions) ---
+        all_headings = [h for level in ("h2", "h3") for h in page.headings.get(level, [])]
+        question_headings = [h for h in all_headings if self._is_question(h)]
+        faq_qs = visible_faq_questions(page)
+        question_count = max(len(question_headings), len(faq_qs))
         results.append(
             scored(
-                "Question-phrased headings",  # Parameter name
-                "H2/H3 as natural-language questions",  # What to check
-                meeting=len(question_headings) >= 2,  # A couple of question headings
-                partial=len(question_headings) == 1,  # One question heading
-                method=DetectionMethod.CRAWL,  # Parsed headings
-                detail=f"{len(question_headings)} of {len(all_headings)} H2/H3 are questions",  # Evidence
+                "Question-phrased headings",
+                "H2/H3 as natural-language questions",
+                meeting=question_count >= 2,
+                partial=question_count == 1,
+                method=DetectionMethod.CRAWL,
+                detail=f"{len(question_headings)} of {len(all_headings)} H2/H3 are questions; visible FAQ questions={len(faq_qs)}",
                 recommendation="Phrase some H2/H3 headings as the natural-language questions users ask.",
                 priority=Priority.MEDIUM,
             )
         )
 
-        # --- FAQ section (FAQPage schema or visible Q&A) ---
-        has_faq_schema = type_present(page, "FAQPage")  # FAQPage JSON-LD present?
-        has_faq_text = "frequently asked questions" in page.visible_text.lower() or len(question_headings) >= 3
+        # --- FAQ section: visible FAQ is Meeting; schema is a bonus ---
+        has_faq_schema = type_present(page, "FAQPage")
+        has_faq_text = (
+            "frequently asked questions" in page.visible_text.lower()
+            or len(faq_qs) >= 2
+            or len(question_headings) >= 3
+        )
         results.append(
             scored(
-                "FAQ section",  # Parameter name
-                "Marked up with FAQPage schema; long-tail variants",  # What to check
-                meeting=has_faq_schema,  # Best: schema-marked FAQ
-                partial=has_faq_text,  # Visible FAQ without schema
-                method=DetectionMethod.CRAWL,  # JSON-LD + content
-                detail=f"FAQPage schema={has_faq_schema}, visible FAQ={has_faq_text}",  # Evidence
-                recommendation="Add an FAQ section with FAQPage schema covering long-tail question variants.",
+                "FAQ section",
+                "Visible FAQ questions (schema optional)",
+                meeting=has_faq_schema or has_faq_text,
+                partial=len(faq_qs) == 1,
+                method=DetectionMethod.CRAWL,
+                detail=f"visible FAQ={has_faq_text}, questions={len(faq_qs)}, FAQPage schema={has_faq_schema} (optional)",
+                recommendation="Add a visible FAQ section; FAQPage schema is optional extra markup.",
                 priority=Priority.MEDIUM,
             )
         )
 
-        # --- TL;DR / summary box (Gemini) ---
-        lower = page.visible_text.lower()  # Lower-cased body
+        # --- TL;DR / summary box from real intro, not nav ---
+        lower = page.visible_text.lower()
         has_tldr_marker = any(m in lower for m in ("tl;dr", "tldr", "in summary", "key takeaways", "summary:"))
+        intro_ok = 20 <= intro_words <= 90
         results.append(
             await llm_scored(
-                "TL;DR / summary box",  # Parameter name
-                "Scannable summary easy for AI to lift",  # What to check
-                gemini=gem,  # Gemini judges presence of a liftable summary
-                signal=f"First 1500 chars: {page.visible_text[:1500]}. "
+                "TL;DR / summary box",
+                "Scannable summary easy for AI to lift",
+                gemini=gem,
+                signal=f"Intro: {intro}. Body: {page_body_sample(page, limit=1200)}. "
                 "Is there a scannable TL;DR/summary an AI could lift verbatim?",
-                fallback_meeting=has_tldr_marker,  # Heuristic: explicit summary marker
-                fallback_detail=f"summary marker present: {has_tldr_marker}",  # Fallback evidence
+                fallback_meeting=has_tldr_marker or intro_ok,
+                fallback_detail=f"summary marker={has_tldr_marker}, intro words={intro_words}",
                 recommendation="Add a short TL;DR/summary box near the top that AI engines can lift.",
                 priority=Priority.MEDIUM,
+                crawl_meeting=has_tldr_marker or intro_ok,
+                crawl_detail=f"liftable intro ({intro_words} words): {intro[:180]}",
             )
         )
 
-        # --- Definition blocks ("X is ...") (Gemini) ---
+        # --- Definition blocks from H1/intro (local practice "X in City") ---
+        definition_like = bool(
+            re.search(
+                r"\b(is|provides|offers|care in|clinic|practice)\b",
+                intro.lower(),
+            )
+        ) or bool((page.headings or {}).get("h1"))
         results.append(
             await llm_scored(
-                "Definition blocks",  # Parameter name
-                '"X is defined as..." near the top',  # What to check
-                gemini=gem,  # Gemini judges definition presence
-                signal=f"First 1200 chars: {page.visible_text[:1200]}. "
-                "Is the key term clearly defined near the top (e.g. 'X is ...')?",
-                fallback_meeting=" is " in page.visible_text[:400].lower(),  # Heuristic: a definition phrase
-                fallback_detail="Heuristic: 'X is ...' pattern near the top.",  # Fallback evidence
+                "Definition blocks",
+                '"X is defined as..." near the top',
+                gemini=gem,
+                signal=f"Intro: {intro}. "
+                "Is the key term clearly defined near the top (e.g. 'X is ...' or 'X provides ...')?",
+                fallback_meeting=definition_like,
+                fallback_detail=f"definition-like intro={definition_like}",
                 recommendation="Define the core term explicitly near the top of the page.",
                 priority=Priority.LOW,
+                crawl_meeting=definition_like and intro_words >= 15,
+                crawl_detail=f"opening definition: {intro[:180]}",
             )
         )
 
         # --- Step-by-step answers (ordered lists with action verbs) ---
-        ordered_lists = page.soup.find_all("ol") if page.soup else []  # <ol> elements
-        steps = max((len(ol.find_all("li")) for ol in ordered_lists), default=0)  # Longest step list
-        results.append(
-            scored(
-                "Step-by-step answers",  # Parameter name
-                "Numbered steps with clear action verbs",  # What to check
-                meeting=steps >= 3,  # A real procedure has several steps
-                partial=steps in (1, 2),  # A short list
-                method=DetectionMethod.CRAWL,  # Parsed ordered lists
-                detail=f"longest ordered list has {steps} items",  # Evidence
-                recommendation="Use numbered (ol) steps with action verbs for how-to content.",
-                priority=Priority.LOW,
-                confidence=Confidence.MEDIUM,
+        ordered_lists = page.soup.find_all("ol") if page.soup else []
+        steps = max((len(ol.find_all("li")) for ol in ordered_lists), default=0)
+        if is_local_service_hub(page) and steps < 3:
+            results.append(
+                not_applicable(
+                    "Step-by-step answers",
+                    "Numbered steps with clear action verbs",
+                    DetectionMethod.CRAWL,
+                    "Not applicable: local service pages are not how-to pages.",
+                )
             )
-        )
+        else:
+            results.append(
+                scored(
+                    "Step-by-step answers",
+                    "Numbered steps with clear action verbs",
+                    meeting=steps >= 3,
+                    partial=steps in (1, 2),
+                    method=DetectionMethod.CRAWL,
+                    detail=f"longest ordered list has {steps} items",
+                    recommendation="Use numbered (ol) steps with action verbs for how-to content.",
+                    priority=Priority.LOW,
+                    confidence=Confidence.MEDIUM,
+                )
+            )
 
         # --- Comparison answers (tables or "A vs B") ---
-        has_table = bool(page.soup and page.soup.find("table"))  # A real table present?
-        has_vs = " vs " in lower or " versus " in lower  # Comparative phrasing present?
-        results.append(
-            scored(
-                "Comparison answers",  # Parameter name
-                'Tables or "A vs B" sections for comparative queries',  # What to check
-                meeting=has_table or has_vs,  # Either signal satisfies comparison readiness
-                method=DetectionMethod.CRAWL,  # Detected comparison structures
-                detail=f"table={has_table}, 'vs' phrasing={has_vs}",  # Evidence
-                recommendation="Add comparison tables or 'A vs B' sections for comparative queries.",
-                priority=Priority.LOW,
-                confidence=Confidence.MEDIUM,
+        has_table = bool(page.soup and page.soup.find("table"))
+        has_vs = " vs " in lower or " versus " in lower
+        if is_local_service_hub(page) and not (has_table or has_vs):
+            results.append(
+                not_applicable(
+                    "Comparison answers",
+                    'Tables or "A vs B" sections for comparative queries',
+                    DetectionMethod.CRAWL,
+                    "Not applicable: local service pages are not comparison pages.",
+                )
             )
-        )
+        else:
+            results.append(
+                scored(
+                    "Comparison answers",
+                    'Tables or "A vs B" sections for comparative queries',
+                    meeting=has_table or has_vs,
+                    method=DetectionMethod.CRAWL,
+                    detail=f"table={has_table}, 'vs' phrasing={has_vs}",
+                    recommendation="Add comparison tables or 'A vs B' sections for comparative queries.",
+                    priority=Priority.LOW,
+                    confidence=Confidence.MEDIUM,
+                )
+            )
 
         return results  # All Answerability rows
 
@@ -252,20 +348,30 @@ class ExtractabilityAgent(BaseAgent):
         )
 
         # --- Code blocks / data blocks (pre/code) ---
-        code_count = len(soup.find_all(["pre", "code"])) if soup else 0  # Code/data blocks
-        results.append(
-            scored(
-                "Code blocks / data blocks",  # Parameter name
-                "pre/code tags; machine-readable tables",  # What to check
-                meeting=code_count >= 1 or table_count >= 1,  # Has machine-readable blocks
-                partial=True,  # Not all pages need code; absence is only a partial miss
-                method=DetectionMethod.CRAWL,  # Detected code/data markup
-                detail=f"pre/code blocks={code_count}",  # Evidence
-                recommendation="Wrap code/data in <pre>/<code> and use real tables for datasets.",
-                priority=Priority.LOW,
-                confidence=Confidence.LOW,
+        code_count = len(soup.find_all(["pre", "code"])) if soup else 0
+        if is_local_service_hub(page) and code_count == 0 and table_count == 0:
+            results.append(
+                not_applicable(
+                    "Code blocks / data blocks",
+                    "pre/code tags; machine-readable tables",
+                    DetectionMethod.CRAWL,
+                    "Not applicable: local service pages are not expected to ship code or datasets.",
+                )
             )
-        )
+        else:
+            results.append(
+                scored(
+                    "Code blocks / data blocks",
+                    "pre/code tags; machine-readable tables",
+                    meeting=code_count >= 1 or table_count >= 1,
+                    partial=True,
+                    method=DetectionMethod.CRAWL,
+                    detail=f"pre/code blocks={code_count}",
+                    recommendation="Wrap code/data in <pre>/<code> and use real tables for datasets.",
+                    priority=Priority.LOW,
+                    confidence=Confidence.LOW,
+                )
+            )
 
         # --- No content locked in images/PDFs (Gemini + heuristic) ---
         img_to_text = (len(page.images) / max(page.word_count, 1))  # Images per word (high => image-heavy)
@@ -292,7 +398,9 @@ class ExtractabilityAgent(BaseAgent):
                 gemini=gem,  # Gemini judges terminology consistency
                 signal=f"Headings: {[h for v in page.headings.values() for h in v][:20]}. "
                 f"Sample text: {page.visible_text[:1500]}. "
-                "Is terminology consistent (no confusing synonym-switching for the same concept)?",
+                "Is terminology consistent? Related service names (e.g. annual physicals vs "
+                "school/sports/work physicals) are different offerings, not mixed wording. "
+                "Only flag the same offering described with conflicting terms.",
                 fallback_meeting=True,  # Optimistic default when Gemini is unavailable
                 fallback_detail="Heuristic default (Gemini unavailable).",  # Fallback evidence
                 recommendation="Use one consistent term per concept throughout the page.",
@@ -328,20 +436,8 @@ class CitabilityAgent(BaseAgent):
         lower = page.visible_text.lower()  # Lower-cased body text
         results: list[ParameterResult] = []  # Accumulate rows
 
-        # --- Author + credentials (Gemini) ---
-        results.append(
-            await llm_scored(
-                "Author + credentials",  # Parameter name
-                "Named author, bio, qualifications visible",  # What to check
-                gemini=gem,  # Gemini judges author signals
-                signal=f"Text (first 2000 chars): {page.visible_text[:2000]}. "
-                "Is there a named author with a bio and visible qualifications/credentials?",
-                fallback_meeting=("author" in lower or "written by" in lower or "by " in lower[:200]),
-                fallback_detail="Heuristic: author byline mention.",  # Fallback evidence
-                recommendation="Add a named author with a bio and relevant credentials.",
-                priority=Priority.MEDIUM,
-            )
-        )
+        # --- Author + credentials (full-page evidence; Gemini only if none) ---
+        results.append(await score_author_credentials(page, gem))
 
         # --- Sources & citations (outbound links + references section) ---
         outbound = page.outbound_links  # External links
@@ -359,37 +455,53 @@ class CitabilityAgent(BaseAgent):
             )
         )
 
-        # --- Statistics & data (detect + Gemini) ---
-        stats = _STAT_RE.findall(page.visible_text)  # Quantitative claims found
+        # --- Statistics & data (include price, hours, phone — not only %/million) ---
+        stats = _STAT_RE.findall(page.visible_text)
+        local_stats = local_stat_hits(page)
         results.append(
             await llm_scored(
-                "Statistics & data",  # Parameter name
-                "Quantitative claims with source attribution",  # What to check
-                gemini=gem,  # Gemini judges whether stats are attributed
-                signal=f"Outbound link count: {len(outbound)}. Sample text: {page.visible_text[:1500]}. "
-                "Are quantitative claims (stats/data) present and attributed to sources?",
-                fallback_meeting=len(stats) >= 2 and len(outbound) >= 1,  # Has stats + a source
-                fallback_detail=f"{len(stats)} stat-like tokens, {len(outbound)} outbound links",  # Evidence
+                "Statistics & data",
+                "Quantitative claims with source attribution",
+                gemini=gem,
+                signal=f"Outbound link count: {len(outbound)}. Facts: {local_stats}. "
+                f"Body: {page_body_sample(page, limit=1200)}. "
+                "Are quantitative claims (stats/data) present?",
+                fallback_meeting=len(local_stats) >= 2 or (len(stats) >= 2 and len(outbound) >= 1),
+                fallback_detail=f"{len(local_stats)} local facts, {len(stats)} stat-like tokens, {len(outbound)} outbound links",
                 recommendation="Back quantitative claims with cited, linked sources.",
                 priority=Priority.LOW,
+                crawl_meeting=len(local_stats) >= 2,
+                crawl_detail=f"quantitative facts: {', '.join(local_stats[:4])}",
             )
         )
 
-        # --- Publish + updated dates (HTML + Article schema) ---
-        has_iso = bool(_ISO_DATE_RE.search(page.html))  # ISO date in markup?
+        # --- Publish + updated dates (required on articles, not local-business hubs) ---
+        has_iso = bool(_ISO_DATE_RE.search(page.html))
         has_dates_schema = block_mentions(page, "datePublished") or block_mentions(page, "dateModified")
-        results.append(
-            scored(
-                "Publish + updated dates",  # Parameter name
-                "ISO 8601 dates in HTML + Article schema",  # What to check
-                meeting=has_iso and has_dates_schema,  # Both visible + schema dates
-                partial=has_iso or has_dates_schema,  # One of the two
-                method=DetectionMethod.CRAWL,  # Parsed dates + JSON-LD
-                detail=f"iso date={has_iso}, schema dates={has_dates_schema}",  # Evidence
-                recommendation="Expose ISO 8601 datePublished/dateModified in HTML and Article schema.",
-                priority=Priority.MEDIUM,
+        article_like = type_present(page, "Article") or type_present(page, "BlogPosting")
+        local_hub = is_local_service_hub(page)
+        if local_hub and not article_like:
+            results.append(
+                not_applicable(
+                    "Publish + updated dates",
+                    "ISO 8601 dates in HTML + Article schema",
+                    DetectionMethod.CRAWL,
+                    "exempt: local service hub (not an article); datePublished is not required.",
+                )
             )
-        )
+        else:
+            results.append(
+                scored(
+                    "Publish + updated dates",
+                    "ISO 8601 dates in HTML + Article schema",
+                    meeting=has_iso and has_dates_schema,
+                    partial=has_iso or has_dates_schema,
+                    method=DetectionMethod.CRAWL,
+                    detail=f"iso date={has_iso}, schema dates={has_dates_schema}, article={article_like}",
+                    recommendation="Expose ISO 8601 datePublished/dateModified in HTML and Article schema.",
+                    priority=Priority.MEDIUM,
+                )
+            )
 
         # --- About / Trust pages (internal links to about/contact/privacy) ---
         link_urls = " ".join(l.url.lower() for l in page.internal_links)  # All internal link URLs
@@ -409,20 +521,30 @@ class CitabilityAgent(BaseAgent):
 
         # --- Expert review signals ("reviewed by"/"fact-checked by") ---
         review_markers = ("medically reviewed", "fact-checked", "fact checked", "reviewed by", "expert reviewed")
-        has_review = any(m in lower for m in review_markers)  # Review label present?
-        results.append(
-            scored(
-                "Expert review signals",  # Parameter name
-                '"Medically reviewed by..."/"Fact-checked by..." labels',  # What to check
-                meeting=has_review,  # Review label present
-                partial=True,  # Not all content needs review labels; absence is a soft miss
-                method=DetectionMethod.CRAWL,  # Pattern detection
-                detail=f"review label present: {has_review}",  # Evidence
-                recommendation='Add "Reviewed by"/"Fact-checked by" labels for YMYL content.',
-                priority=Priority.LOW,
-                confidence=Confidence.MEDIUM,
+        has_review = any(m in lower for m in review_markers)
+        if is_local_service_hub(page) and not has_review:
+            results.append(
+                not_applicable(
+                    "Expert review signals",
+                    '"Reviewed by..."/"Fact-checked by..." labels',
+                    DetectionMethod.CRAWL,
+                    "Not applicable: local service pages are not journal articles; a 'reviewed by' label is optional.",
+                )
             )
-        )
+        else:
+            results.append(
+                scored(
+                    "Expert review signals",
+                    '"Reviewed by..."/"Fact-checked by..." labels',
+                    meeting=has_review,
+                    partial=True,
+                    method=DetectionMethod.CRAWL,
+                    detail=f"review label present: {has_review}",
+                    recommendation='Add "Reviewed by"/"Fact-checked by" labels for YMYL content.',
+                    priority=Priority.LOW,
+                    confidence=Confidence.MEDIUM,
+                )
+            )
 
         # --- Wikidata / Wikipedia entity (external) ---
         results.append(await self._entity_row(ctx))  # Delegate to a helper (Wikidata + Wikipedia)
@@ -430,19 +552,22 @@ class CitabilityAgent(BaseAgent):
         # --- Press mentions & awards (on-page + Serper) ---
         results.append(await self._press_row(ctx, lower))  # Delegate (Serper web search)
 
-        # --- Disclaimer / methodology (Gemini) ---
-        has_method = any(w in lower for w in ("methodology", "how we", "our process", "disclaimer"))  # Markers
+        # --- Disclaimer / methodology (emergency/medical disclaimer counts) ---
+        has_method = any(w in lower for w in ("methodology", "how we", "our process", "disclaimer"))
+        has_disclaimer = has_medical_disclaimer(page) or has_method
         results.append(
             await llm_scored(
-                "Disclaimer / methodology",  # Parameter name
-                "Methodology explained for research/data content",  # What to check
-                gemini=gem,  # Gemini judges methodology presence
-                signal=f"Sample text: {page.visible_text[:1500]}. "
-                "For research/data content, is the methodology or a disclaimer explained?",
-                fallback_meeting=has_method,  # Heuristic: methodology markers
-                fallback_detail=f"methodology markers present: {has_method}",  # Fallback evidence
+                "Disclaimer / methodology",
+                "Methodology explained for research/data content",
+                gemini=gem,
+                signal=f"Body: {page_body_sample(page, limit=1500)}. "
+                "For research/data or medical content, is a methodology or disclaimer explained?",
+                fallback_meeting=has_disclaimer,
+                fallback_detail=f"disclaimer/methodology present: {has_disclaimer}",
                 recommendation="Explain methodology (or add a disclaimer) for research/data content.",
                 priority=Priority.LOW,
+                crawl_meeting=has_disclaimer,
+                crawl_detail="Medical/emergency disclaimer present on the page.",
             )
         )
 
@@ -452,6 +577,13 @@ class CitabilityAgent(BaseAgent):
         """Check Wikidata + Wikipedia for the brand/organisation entity."""
         # Derive a brand name from Organization schema, then OG site name, then the host
         brand = self._brand_name(ctx.page)  # Best-effort brand name
+        if is_local_service_hub(ctx.page):
+            return not_applicable(
+                "Wikidata / Wikipedia entity",
+                "Organisation/person entity exists",
+                DetectionMethod.EXTERNAL,
+                "Not applicable: a single-location local business is not expected to have a Wikipedia/Wikidata item.",
+            )
         if not brand:  # No usable brand name
             return not_measured(
                 "Wikidata / Wikipedia entity", "Organisation/person entity exists",
@@ -473,19 +605,26 @@ class CitabilityAgent(BaseAgent):
 
     async def _press_row(self, ctx: AgentContext, lower: str) -> ParameterResult:
         """Detect press mentions/awards on-page and via a Serper web search."""
-        on_page = any(m in lower for m in ("featured in", "as seen on", "award", "winner"))  # On-page markers
-        brand = self._brand_name(ctx.page)  # Brand name for the search query
-        external_hits = 0  # Number of press results found via Serper
-        if ctx.clients.serper.enabled and brand:  # Only search when Serper is available
-            results = await ctx.clients.serper.search(f'"{brand}" press OR featured OR award', num=10)  # Search
-            external_hits = len(results)  # Count results as a weak signal
+        on_page = any(m in lower for m in ("featured in", "as seen on", "award", "winner"))
+        if is_local_service_hub(ctx.page) and not on_page:
+            return not_applicable(
+                "Press mentions & awards",
+                "Featured-in logos and award badges",
+                DetectionMethod.EXTERNAL,
+                "Not applicable: a single-location local business is not expected to have press badges.",
+            )
+        brand = self._brand_name(ctx.page)
+        external_hits = 0
+        if ctx.clients.serper.enabled and brand:
+            results = await ctx.clients.serper.search(f'"{brand}" press OR featured OR award', num=10)
+            external_hits = len(results)
         return scored(
-            "Press mentions & awards",  # Parameter name
-            "Featured-in logos and award badges",  # What to check
-            meeting=on_page or external_hits >= 3,  # On-page badges or several external mentions
-            partial=external_hits >= 1,  # At least one external mention
-            method=DetectionMethod.EXTERNAL,  # On-page + Serper
-            detail=f"on_page_markers={on_page}, serper_hits={external_hits}",  # Evidence
+            "Press mentions & awards",
+            "Featured-in logos and award badges",
+            meeting=on_page or external_hits >= 3,
+            partial=external_hits >= 1,
+            method=DetectionMethod.EXTERNAL,
+            detail=f"on_page_markers={on_page}, serper_hits={external_hits}",
             recommendation="Showcase press mentions and awards (with badges) and earn external coverage.",
             priority=Priority.LOW,
             confidence=Confidence.MEDIUM,
@@ -494,14 +633,15 @@ class CitabilityAgent(BaseAgent):
     @staticmethod
     def _brand_name(page) -> str:
         """Best-effort brand/organisation name from schema, OG tags or the host."""
-        for block in page.jsonld:  # Prefer an explicit Organization name
-            t = block.get("@type")  # Block type(s)
-            if (t == "Organization" or (isinstance(t, list) and "Organization" in t)) and block.get("name"):
-                return str(block["name"])  # Schema-declared name
-        if page.meta_tags.get("og:site_name"):  # Fall back to OpenGraph site name
-            return page.meta_tags["og:site_name"]  # OG site name
-        host = page.host.removeprefix("www.")  # Otherwise derive from the host
-        return host.split(".")[0].capitalize() if host else ""  # First label of the domain
+        for block in page.jsonld:
+            t = block.get("@type")
+            types = {t} if isinstance(t, str) else {str(x) for x in (t or [])}
+            if "Organization" in expand_schema_types(types) and block.get("name"):
+                return str(block["name"])
+        if page.meta_tags.get("og:site_name"):
+            return page.meta_tags["og:site_name"]
+        host = page.host.removeprefix("www.")
+        return host.split(".")[0].capitalize() if host else ""
 
 # ============================================================================
 # ai structured data
@@ -526,56 +666,54 @@ class AiStructuredDataAgent(BaseAgent):
             "Organization", required=True, recommendation="Add Organization JSON-LD with name/url/logo/sameAs.",
             priority=Priority.MEDIUM,
         ))
+        results.append(self._alternate_name_row(page))
 
-        # Article is expected for content pages; treat absence as a soft miss (Partial)
+        local_hub = is_local_service_hub(page)
         results.append(self._schema_row(
             page, "Article schema", "headline, author, datePublished, dateModified, publisher",
-            "Article", required=False, recommendation="Add Article JSON-LD (headline, author, dates, publisher).",
+            "Article", required=False, na_if_absent=local_hub,
+            recommendation="Add Article JSON-LD (headline, author, dates, publisher).",
             priority=Priority.MEDIUM,
         ))
-
-        # The remaining schema types are content-type specific: absence => Partial, not failure
         results.append(self._schema_row(
             page, "FAQPage schema", "Q&A pairs in JSON-LD", "FAQPage", required=False,
-            recommendation="Add FAQPage JSON-LD for question/answer content.", priority=Priority.LOW,
-        ))
-        results.append(self._schema_row(
-            page, "HowTo schema", "Steps with name, text, image", "HowTo", required=False,
-            recommendation="Add HowTo JSON-LD for step-by-step content.", priority=Priority.LOW,
-        ))
-        results.append(self._schema_row(
-            page, "Product / Offer schema", "name, description, price, availability, aggregateRating",
-            "Product", required=False, recommendation="Add Product/Offer JSON-LD for product pages.",
+            na_if_absent=True,
+            recommendation="Add FAQPage JSON-LD on /faq and service pages that have Q&A.",
             priority=Priority.LOW,
         ))
-        results.append(self._schema_row(
-            page, "Dataset schema", "For research/data pages", "Dataset", required=False,
-            recommendation="Add Dataset JSON-LD for research/data pages.", priority=Priority.LOW,
-        ))
-        results.append(self._schema_row(
-            page, "Event schema", "For time-bound content", "Event", required=False,
-            recommendation="Add Event JSON-LD for time-bound content.", priority=Priority.LOW,
-        ))
-        results.append(self._schema_row(
-            page, "ClaimReview schema", "Fact-check pages", "ClaimReview", required=False,
-            recommendation="Add ClaimReview JSON-LD for fact-check content.", priority=Priority.LOW,
-        ))
+        for name, what, typ, rec in (
+            ("HowTo schema", "Steps with name, text, image", "HowTo", "Add HowTo JSON-LD for step-by-step content."),
+            ("Product / Offer schema", "name, description, price, availability, aggregateRating", "Product", "Add Product/Offer JSON-LD for product pages."),
+            ("Dataset schema", "For research/data pages", "Dataset", "Add Dataset JSON-LD for research/data pages."),
+            ("Event schema", "For time-bound content", "Event", "Add Event JSON-LD for time-bound content."),
+            ("ClaimReview schema", "Fact-check pages", "ClaimReview", "Add ClaimReview JSON-LD for fact-check content."),
+        ):
+            results.append(self._schema_row(
+                page, name, what, typ, required=False, na_if_absent=True, recommendation=rec, priority=Priority.LOW,
+            ))
 
-        # SpeakableSpecification is detected by mention (it is nested, not a top-level @type)
         speakable = block_mentions(page, "speakable") or block_mentions(page, "SpeakableSpecification")
-        results.append(
-            scored(
-                "SpeakableSpecification",  # Parameter name
-                "Important passages marked for voice/AI",  # What to check
-                meeting=speakable,  # Speakable markup present
-                partial=True,  # Optional; absence is only a soft miss
-                method=DetectionMethod.CRAWL,  # Parsed JSON-LD
-                detail=f"speakable present: {speakable}",  # Evidence
-                recommendation="Mark key passages with SpeakableSpecification for voice/AI surfaces.",
-                priority=Priority.LOW,
-                confidence=Confidence.MEDIUM,
+        if speakable:
+            results.append(
+                scored(
+                    "SpeakableSpecification",
+                    "Important passages marked for voice/AI",
+                    meeting=True,
+                    method=DetectionMethod.CRAWL,
+                    detail="speakable present: True",
+                    priority=Priority.LOW,
+                    confidence=Confidence.MEDIUM,
+                )
             )
-        )
+        else:
+            results.append(
+                not_applicable(
+                    "SpeakableSpecification",
+                    "Important passages marked for voice/AI",
+                    DetectionMethod.CRAWL,
+                    "Not applicable on local service pages; SpeakableSpecification is optional voice markup.",
+                )
+            )
 
         return results  # All AI Structured Data rows
 
@@ -589,23 +727,75 @@ class AiStructuredDataAgent(BaseAgent):
         required: bool,
         recommendation: str,
         priority: Priority,
+        na_if_absent: bool = False,
     ) -> ParameterResult:
-        """Build a row for a single schema type's presence.
-
-        `required=True` => absence is Not Meeting; otherwise absence is Partial
-        (the schema only applies to certain content types).
-        """
-        present = type_present(page, type_name)  # Is the @type present?
+        """Build a row for a single schema type's presence."""
+        present = type_present(page, type_name)
+        if present:
+            return scored(
+                name, what, meeting=True, method=DetectionMethod.CRAWL,
+                detail=f"{type_name} schema present: True",
+                priority=priority, confidence=Confidence.HIGH,
+            )
+        if na_if_absent:
+            return not_applicable(
+                name, what, DetectionMethod.CRAWL,
+                f"Not applicable: {type_name} is not required on this page type.",
+            )
         return scored(
             name,
             what,
-            meeting=present,  # Meeting when the schema exists
-            partial=(not present) and (not required),  # Optional schema absent => Partial
-            method=DetectionMethod.CRAWL,  # Parsed JSON-LD
-            detail=f"{type_name} schema present: {present}",  # Evidence
-            recommendation=recommendation,  # Concrete fix
-            priority=priority,  # Fix priority
-            confidence=Confidence.HIGH,  # Deterministic schema detection
+            meeting=False,
+            partial=not required,
+            method=DetectionMethod.CRAWL,
+            detail=f"{type_name} schema present: False",
+            recommendation=recommendation,
+            priority=priority,
+            confidence=Confidence.HIGH,
+        )
+
+    @staticmethod
+    def _alternate_name_row(page) -> ParameterResult:
+        """Partial when schema name is not in the title and alternateName is missing."""
+        what = "alternateName for brand variants Google may search"
+        schema_name = schema_organization_name(page)
+        if not schema_name:
+            return not_applicable(
+                "Organization alternate names",
+                what,
+                DetectionMethod.CRAWL,
+                "Not applicable: no Organization/LocalBusiness name in JSON-LD.",
+            )
+        alts = schema_alternate_names(page)
+        title_has_name = brand_in_text(schema_name, page.title or "")
+        if alts or title_has_name:
+            return scored(
+                "Organization alternate names",
+                what,
+                meeting=True,
+                method=DetectionMethod.CRAWL,
+                detail=(
+                    f"schema_name='{schema_name}', alternateName={alts or 'none'}, "
+                    f"name_in_title={title_has_name}"
+                ),
+                priority=Priority.LOW,
+                confidence=Confidence.HIGH,
+            )
+        return scored(
+            "Organization alternate names",
+            what,
+            meeting=False,
+            partial=True,
+            method=DetectionMethod.CRAWL,
+            detail=(
+                f"schema_name='{schema_name}' is not in the title and alternateName is missing"
+            ),
+            recommendation=(
+                "Add JSON-LD alternateName for brand variants, or put the Organization name "
+                "verbatim in the title."
+            ),
+            priority=Priority.MEDIUM,
+            confidence=Confidence.HIGH,
         )
 
 # ============================================================================
@@ -628,38 +818,52 @@ class EntityClarityAgent(BaseAgent):
         results: list[ParameterResult] = []  # Accumulate rows
 
         # --- In-text definitions (Gemini) ---
+        body = page_body_sample(page, limit=1500)
         results.append(
             await llm_scored(
-                "In-text definitions",  # Parameter name
-                "First use of technical terms defined inline / linked",  # What to check
-                gemini=gem,  # Gemini judges inline definitions
-                signal=f"Sample text: {page.visible_text[:1500]}. "
-                "Are technical terms defined inline (or linked) on first use?",
-                fallback_meeting=any(p in lower for p in (" is a ", " refers to ", " means ")),  # Heuristic
-                fallback_detail="Heuristic: definition phrases present.",  # Fallback evidence
+                "In-text definitions",
+                "First use of technical terms defined inline / linked",
+                gemini=gem,
+                signal=(
+                    f"Sample text (use ONLY terms that appear in this sample): {body}. "
+                    "Are technical terms that appear in this sample defined inline or linked on first use? "
+                    "Do not mention services, drugs, or therapies that are not in the sample."
+                ),
+                fallback_meeting=any(p in lower for p in (" is a ", " refers to ", " means ")),
+                fallback_detail="Heuristic: definition phrases present.",
                 recommendation="Define technical terms inline (or link them) on first use.",
                 priority=Priority.LOW,
             )
         )
 
         # --- Glossary page (internal link to a glossary) ---
-        has_glossary = any(  # Look for a glossary/definitions page in internal links
+        has_glossary = any(
             any(s in l.url.lower() or s in l.anchor.lower() for s in ("glossary", "definitions"))
             for l in page.internal_links
         )
-        results.append(
-            scored(
-                "Glossary page",  # Parameter name
-                "Dedicated glossary with anchor links",  # What to check
-                meeting=has_glossary,  # Glossary linked
-                partial=True,  # Optional; absence is a soft miss
-                method=DetectionMethod.CRAWL,  # Detected glossary link
-                detail=f"glossary link present: {has_glossary}",  # Evidence
-                recommendation="Add a glossary page with anchor-linked term definitions.",
-                priority=Priority.LOW,
-                confidence=Confidence.MEDIUM,
+        if is_local_service_hub(page) and not has_glossary:
+            results.append(
+                not_applicable(
+                    "Glossary page",
+                    "Dedicated glossary with anchor links",
+                    DetectionMethod.CRAWL,
+                    "Not applicable: local service pages are not expected to have a glossary.",
+                )
             )
-        )
+        else:
+            results.append(
+                scored(
+                    "Glossary page",
+                    "Dedicated glossary with anchor links",
+                    meeting=has_glossary,
+                    partial=True,
+                    method=DetectionMethod.CRAWL,
+                    detail=f"glossary link present: {has_glossary}",
+                    recommendation="Add a glossary page with anchor-linked term definitions.",
+                    priority=Priority.LOW,
+                    confidence=Confidence.MEDIUM,
+                )
+            )
 
         # --- Named entities marked up (sameAs in JSON-LD) ---
         has_sameas = block_mentions(page, "sameAs")  # sameAs links to authoritative URIs?
@@ -740,14 +944,15 @@ class EntityClarityAgent(BaseAgent):
     @staticmethod
     def _brand_name(page) -> str:
         """Derive a brand name from Organization schema, OG site name, or host."""
-        for block in page.jsonld:  # Prefer an explicit Organization name
-            t = block.get("@type")  # Block type(s)
-            if (t == "Organization" or (isinstance(t, list) and "Organization" in t)) and block.get("name"):
-                return str(block["name"])  # Schema name
-        if page.meta_tags.get("og:site_name"):  # Then OG site name
-            return page.meta_tags["og:site_name"]  # OG name
-        host = page.host.removeprefix("www.")  # Else the domain
-        return host.split(".")[0].capitalize() if host else ""  # First label
+        for block in page.jsonld:
+            t = block.get("@type")
+            types = {t} if isinstance(t, str) else {str(x) for x in (t or [])}
+            if "Organization" in expand_schema_types(types) and block.get("name"):
+                return str(block["name"])
+        if page.meta_tags.get("og:site_name"):
+            return page.meta_tags["og:site_name"]
+        host = page.host.removeprefix("www.")
+        return host.split(".")[0].capitalize() if host else ""
 
 # ============================================================================
 # ai bot crawlability
@@ -955,7 +1160,8 @@ class AiQualityAgent(BaseAgent):
         """Return all AI Quality rows and populate the GEO citation panel."""
         page = ctx.page  # Page signals shorthand
         gem = ctx.clients.gemini  # Gemini client
-        text_sample = page.visible_text[:2500]  # Bounded text sample for judgement prompts
+        text_sample = page_body_sample(page, limit=2500)
+        eeat = collect_eeat_signals(page)
         results: list[ParameterResult] = []  # Accumulate rows
 
         # --- Clarity score (Gemini) ---
@@ -967,13 +1173,17 @@ class AiQualityAgent(BaseAgent):
             priority=Priority.MEDIUM,
         ))
 
-        # --- Authority score (Gemini) ---
+        # --- Authority score (do not claim bios are missing when credentials are on-page) ---
         results.append(await llm_scored(
             "Authority score", "Expertise, credentials, sourcing signaled?", gemini=gem,
-            signal=f"Sample: {text_sample}. Are expertise, credentials and sourcing clearly signalled?",
-            fallback_meeting=len(page.outbound_links) >= 2, fallback_detail="Heuristic on outbound links.",
+            signal=f"Sample: {text_sample}. E-E-A-T evidence: {eeat['detail']}. "
+            "Are expertise, credentials and sourcing clearly signalled?",
+            fallback_meeting=eeat["strong"] or len(page.outbound_links) >= 2,
+            fallback_detail=eeat["detail"] or "Heuristic on outbound links.",
             recommendation="Signal expertise: author credentials, citations and authoritative sources.",
             priority=Priority.MEDIUM,
+            crawl_meeting=eeat["strong"],
+            crawl_detail=eeat["detail"],
         ))
 
         # --- Comprehensiveness (Gemini) ---
@@ -989,12 +1199,14 @@ class AiQualityAgent(BaseAgent):
         # --- Citation likelihood (Gemini) ---
         results.append(await llm_scored(
             "Citation likelihood", "Would an AI engine prefer this source?", gemini=gem,
-            signal=f"Title: {page.title}. Sample: {text_sample}. "
+            signal=f"Title: {page.title}. Sample: {text_sample}. E-E-A-T: {eeat['detail']}. "
             "Would an AI engine prefer to cite this source over typical alternatives?",
-            fallback_meeting=page.word_count >= 600 and len(page.outbound_links) >= 2,
+            fallback_meeting=page.word_count >= 600 and (eeat["strong"] or len(page.outbound_links) >= 2),
             fallback_detail="Heuristic on depth + sourcing.",
             recommendation="Increase citation appeal: original data, clarity, sourcing and structure.",
             priority=Priority.MEDIUM,
+            crawl_meeting=eeat["strong"] and page.word_count >= 600,
+            crawl_detail=eeat["detail"],
         ))
 
         # --- Sample-query self-sufficiency test (Gemini) ---
@@ -1038,53 +1250,68 @@ class AiQualityAgent(BaseAgent):
 
     async def _citation_row(self, ctx: AgentContext) -> ParameterResult:
         """Check whether the domain is cited by Perplexity / Google AI Overview / ChatGPT."""
-        page = ctx.page  # Page signals shorthand
-        host = page.host.removeprefix("www.")  # Bare host for matching
-        query = page.title or host  # Use the page title as the representative query
-        if not host:  # No host means nothing to check
+        page = ctx.page
+        host = page.host.removeprefix("www.")
+        queries = _citation_queries(page) or [page.title or host]
+        if not host:
             return not_measured(
                 "AI Overview appearance monitoring", "Cited in Google AI Overviews / SearchGPT / Perplexity?",
                 DetectionMethod.EXTERNAL, "No host available to check.",
             )
 
-        # Run the three engine checks concurrently (each degrades to None/empty)
-        pplx_cites, serp_cites, openai_mentions = await asyncio.gather(
-            ctx.clients.perplexity.citations(query) if ctx.clients.perplexity.enabled else _empty_list(),
-            ctx.clients.serpapi.ai_overview_sources(query) if ctx.clients.serpapi.enabled else _empty_list(),
-            ctx.clients.openai.mentions_domain(query, host) if ctx.clients.openai.enabled else _none(),
-        )
+        async def _check_query(q: str):
+            return await asyncio.gather(
+                ctx.clients.perplexity.citations(q) if ctx.clients.perplexity.enabled else _empty_list(),
+                ctx.clients.serpapi.ai_overview_sources(q) if ctx.clients.serpapi.enabled else _empty_list(),
+                ctx.clients.openai.mentions_domain(q, host) if ctx.clients.openai.enabled else _none(),
+            )
 
-        # Determine which engines cite this domain
-        in_pplx = any(host in (u or "") for u in pplx_cites)  # Perplexity cites the host?
-        in_serp = any(host in (u or "") for u in serp_cites)  # AI Overview cites the host?
-        in_openai = bool(openai_mentions)  # ChatGPT references the host?
-        engines = [name for name, hit in (("Perplexity", in_pplx), ("Google AI Overview", in_serp), ("ChatGPT", in_openai)) if hit]
+        engines: list[str] = []
+        cited_queries: list[str] = []
+        pplx_cites: list = []
+        serp_cites: list = []
+        openai_mentions = None
+        for q in queries[:3]:
+            extra = await _check_query(q)
+            in_pplx = any(host in (u or "") for u in extra[0])
+            in_serp = any(host in (u or "") for u in extra[1])
+            in_openai = bool(extra[2])
+            hits = [name for name, hit in (("Perplexity", in_pplx), ("Google AI Overview", in_serp), ("ChatGPT", in_openai)) if hit]
+            if hits:
+                cited_queries.append(q)
+                engines.extend(hits)
+                pplx_cites, serp_cites, openai_mentions = extra
+        engines = list(dict.fromkeys(engines))
+        query = cited_queries[0] if cited_queries else queries[0]
+        if not pplx_cites and not serp_cites:
+            pplx_cites, serp_cites, openai_mentions = await _check_query(query)
 
-        # Record the panel data the GEO report renders (engines + competitor citations)
         self._panel = {
-            "query": query,  # Representative query used
-            "cited_by": engines,  # Engines that cite the domain
-            "perplexity_sources": pplx_cites[:10],  # Top Perplexity sources
-            "ai_overview_sources": serp_cites[:10],  # Top AI Overview sources
-            "chatgpt_mentions": openai_mentions,  # None when unavailable
+            "query": query,
+            "queries": queries[:3],
+            "cited_by": engines,
+            "perplexity_sources": pplx_cites[:10],
+            "ai_overview_sources": serp_cites[:10],
+            "chatgpt_mentions": openai_mentions,
         }
 
         any_enabled = ctx.clients.perplexity.enabled or ctx.clients.serpapi.enabled or ctx.clients.openai.enabled
-        if not any_enabled:  # No citation engine configured
+        if not any_enabled:
             return not_measured(
                 "AI Overview appearance monitoring", "Cited in Google AI Overviews / SearchGPT / Perplexity?",
                 DetectionMethod.EXTERNAL, "No citation engines available (missing API keys).",
             )
+        q_note = "; ".join(queries[:3])
         return scored(
-            "AI Overview appearance monitoring",  # Parameter name
-            "Cited in Google AI Overviews / SearchGPT / Perplexity?",  # What to check
-            meeting=len(engines) >= 1,  # Cited by at least one engine
-            method=DetectionMethod.EXTERNAL,  # Live citation checks
-            detail=f"cited by: {engines or 'none'} for query '{query[:60]}'",  # Evidence
+            "AI Overview appearance monitoring",
+            "Cited in Google AI Overviews / SearchGPT / Perplexity?",
+            meeting=len(engines) >= 1,
+            method=DetectionMethod.EXTERNAL,
+            detail=f"cited by: {engines or 'none'} for queries [{q_note}]",
             recommendation="Improve answerability/authority so AI engines cite the page for its queries.",
             priority=Priority.MEDIUM,
             confidence=Confidence.MEDIUM,
-            evidence=self._panel,  # Attach panel data to the row too
+            evidence=self._panel,
         )
 
     async def _gap_row(self, ctx: AgentContext) -> ParameterResult:
@@ -1151,87 +1378,114 @@ class MultimodalAgent(BaseAgent):
         results: list[ParameterResult] = []  # Accumulate rows
 
         # --- Image alt text quality ---
-        imgs = [i for i in page.images if i.get("src")]  # Images with a source
-        with_alt = [i for i in imgs if i.get("alt")]  # Images with a non-empty alt
-        descriptive = [i for i in with_alt if len((i.get("alt") or "").split()) >= 3]  # Multi-word alts
-        share = (len(descriptive) / len(imgs)) if imgs else 1.0  # Share of descriptive alts
+        sourced = [i for i in page.images if i.get("src")]
+        informational = [i for i in sourced if i.get("alt") != ""]
+        descriptive = [i for i in informational if len((i.get("alt") or "").split()) >= 3]
+        share = (len(descriptive) / len(informational)) if informational else 1.0
         results.append(
             scored(
-                "Image alt text quality",  # Parameter name
-                "Descriptive alts that match image content",  # What to check
-                meeting=(not imgs) or share >= 0.6,  # No images, or mostly descriptive alts
-                partial=bool(imgs) and share >= 0.3,  # Some descriptive alts
-                method=DetectionMethod.CRAWL,  # Parsed alts (Gemini vision optional)
-                detail=f"{len(descriptive)}/{len(imgs)} images have descriptive alts",  # Evidence
+                "Image alt text quality",
+                "Descriptive alts on informational images; alt=\"\" is decorative",
+                meeting=(not informational) or share >= 0.6,
+                partial=bool(informational) and share >= 0.3,
+                method=DetectionMethod.CRAWL,
+                detail=(
+                    f"{len(descriptive)}/{len(informational)} informational images have descriptive alts "
+                    f"({len(sourced) - len(informational)} decorative alt=\"\")"
+                ),
                 recommendation="Write descriptive alt text (3+ meaningful words) that matches each image.",
                 priority=Priority.LOW,
             )
         )
 
         # --- Video transcripts ---
-        has_video = bool(page.soup and page.soup.find(["video", "iframe"]))  # Video/embeds present?
-        lower = page.visible_text.lower()  # Lower-cased body
-        has_transcript = "transcript" in lower or type_present(page, "VideoObject")  # Transcript signal
-        results.append(
-            scored(
-                "Video transcripts",  # Parameter name
-                "Full text transcripts on-page or in schema",  # What to check
-                meeting=(not has_video) or has_transcript,  # No video, or a transcript exists
-                partial=has_video and not has_transcript,  # Video without a transcript
-                method=DetectionMethod.CRAWL,  # Detected transcript/VideoObject
-                detail=f"video={has_video}, transcript signal={has_transcript}",  # Evidence
-                recommendation="Provide full text transcripts for videos (on-page or in VideoObject schema).",
-                priority=Priority.LOW,
-                confidence=Confidence.MEDIUM,
+        has_video = _geo_has_real_video(page.soup)
+        lower = page.visible_text.lower()
+        has_transcript = "transcript" in lower or type_present(page, "VideoObject")
+        if not has_video:
+            results.append(
+                not_applicable(
+                    "Video transcripts",
+                    "Full text transcripts on-page or in schema",
+                    DetectionMethod.CRAWL,
+                    "Not applicable: no video embed on this page.",
+                )
             )
-        )
+        else:
+            results.append(
+                scored(
+                    "Video transcripts",
+                    "Full text transcripts on-page or in schema",
+                    meeting=has_transcript,
+                    method=DetectionMethod.CRAWL,
+                    detail=f"video={has_video}, transcript signal={has_transcript}",
+                    recommendation="Provide full text transcripts for videos (on-page or in VideoObject schema).",
+                    priority=Priority.LOW,
+                    confidence=Confidence.MEDIUM,
+                )
+            )
 
-        # --- Conversational phrasing (Gemini) ---
+        # --- Conversational phrasing (FAQ / spoken questions count) ---
+        faq_qs = visible_faq_questions(page)
         results.append(
             await llm_scored(
-                "Conversational phrasing",  # Parameter name
-                "Some content in natural spoken language for voice",  # What to check
-                gemini=gem,  # Gemini judges tone
-                signal=f"Sample: {page.visible_text[:1500]}. "
+                "Conversational phrasing",
+                "Some content in natural spoken language for voice",
+                gemini=gem,
+                signal=f"FAQ questions: {faq_qs[:6]}. Body: {page_body_sample(page, limit=1200)}. "
                 "Is some content phrased in natural, spoken language suitable for voice answers?",
-                fallback_meeting=True,  # Optimistic default when Gemini is unavailable
-                fallback_detail="Heuristic default (Gemini unavailable).",  # Fallback evidence
+                fallback_meeting=len(faq_qs) >= 2,
+                fallback_detail=f"conversational questions={len(faq_qs)}",
                 recommendation="Include some natural, conversational phrasing suited to voice answers.",
                 priority=Priority.LOW,
+                crawl_meeting=len(faq_qs) >= 2,
+                crawl_detail=f"{len(faq_qs)} spoken-language questions on the page.",
             )
         )
 
-        # --- Featured snippet shape (paragraph/list/table) (Gemini) ---
-        has_list = bool(page.soup and page.soup.find(["ul", "ol"]))  # List present?
-        has_table = bool(page.soup and page.soup.find("table"))  # Table present?
+        # --- Featured snippet shape (lists/lead paragraph already on the page) ---
+        has_list = bool(page.soup and page.soup.find(["ul", "ol"]))
+        has_table = bool(page.soup and page.soup.find("table"))
+        lead = page_intro_text(page, max_words=60)
+        snippet_ready = has_list or has_table or 20 <= len(lead.split()) <= 80
         results.append(
             await llm_scored(
-                "Featured snippet shape",  # Parameter name
-                "Match Google's voice/AI format: paragraph, list, or table",  # What to check
-                gemini=gem,  # Gemini judges snippet-shaped content
-                signal=f"Has list: {has_list}. Has table: {has_table}. Sample: {page.visible_text[:1000]}. "
+                "Featured snippet shape",
+                "Match Google's voice/AI format: paragraph, list, or table",
+                gemini=gem,
+                signal=f"Has list: {has_list}. Has table: {has_table}. Lead: {lead}. "
                 "Is content shaped as a concise paragraph, list or table that fits a featured snippet?",
-                fallback_meeting=has_list or has_table,  # Heuristic: structured content present
-                fallback_detail=f"list={has_list}, table={has_table}",  # Fallback evidence
+                fallback_meeting=snippet_ready,
+                fallback_detail=f"list={has_list}, table={has_table}, lead words={len(lead.split())}",
                 recommendation="Shape key answers as a concise paragraph, list or table for snippets.",
                 priority=Priority.LOW,
+                crawl_meeting=snippet_ready,
+                crawl_detail=f"list={has_list}, table={has_table}, lead words={len(lead.split())}",
             )
         )
 
         # --- SpeakableSpecification (voice) ---
         speakable = block_mentions(page, "speakable") or block_mentions(page, "SpeakableSpecification")
-        results.append(
-            scored(
-                "SpeakableSpecification (voice)",  # Parameter name
-                "Passages marked for text-to-speech",  # What to check
-                meeting=speakable,  # Speakable markup present
-                partial=True,  # Optional; absence is a soft miss
-                method=DetectionMethod.CRAWL,  # Parsed JSON-LD
-                detail=f"speakable present: {speakable}",  # Evidence
-                recommendation="Mark key passages with SpeakableSpecification for text-to-speech.",
-                priority=Priority.LOW,
-                confidence=Confidence.MEDIUM,
+        if speakable:
+            results.append(
+                scored(
+                    "SpeakableSpecification (voice)",
+                    "Passages marked for text-to-speech",
+                    meeting=True,
+                    method=DetectionMethod.CRAWL,
+                    detail="speakable present: True",
+                    priority=Priority.LOW,
+                    confidence=Confidence.MEDIUM,
+                )
             )
-        )
+        else:
+            results.append(
+                not_applicable(
+                    "SpeakableSpecification (voice)",
+                    "Passages marked for text-to-speech",
+                    DetectionMethod.CRAWL,
+                    "Not applicable on local service pages; optional voice markup.",
+                )
+            )
 
         return results  # All Multimodal & Voice rows

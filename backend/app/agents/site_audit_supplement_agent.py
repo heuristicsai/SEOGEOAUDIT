@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from urllib.parse import urlparse
 
-from app.agents.base import AgentContext, BaseAgent, audit_score, manual, not_measured, scored
+from app.agents.base import AgentContext, BaseAgent, audit_score, manual, not_measured, not_applicable, scored
 from app.agents.geo_agents import AiBotCrawlabilityAgent
 from app.crawl import is_reportable_http_error, registrable_host
 from app.internal_link_distribution import (
@@ -414,35 +414,59 @@ class SiteAuditSupplementAgent(BaseAgent):
                 weight=_W,
             )
         )
-        cert_ok = page.tls_cert_hostname_ok and (
-            page.tls_cert_days_remaining is None or page.tls_cert_days_remaining > 0
-        )
-        cert_partial = page.tls_cert_hostname_ok and (
-            page.tls_cert_days_remaining is not None and 0 < page.tls_cert_days_remaining <= 30
-        )
-        results.append(
-            scored(
-                "Certificate hostname",
-                "TLS certificate CN/SAN matches hostname; not expired",
-                meeting=cert_ok and not cert_partial,
-                partial=cert_partial,
-                method=DetectionMethod.CRAWL,
-                detail=f"hostname_ok={page.tls_cert_hostname_ok}, days={page.tls_cert_days_remaining}",
-                weight=_W,
+        probe_failed = (not page.tls_cert_hostname_ok) and page.tls_cert_days_remaining is None
+        if probe_failed:
+            results.append(
+                not_measured(
+                    "Certificate hostname",
+                    "TLS certificate CN/SAN matches hostname; not expired",
+                    DetectionMethod.CRAWL,
+                    f"cert probe failed; live TLS accepted={page.tls_ok}",
+                )
             )
-        )
-        tls_ok = page.tls_version in ("TLSv1.2", "TLSv1.3") if page.tls_version else page.tls_ok
-        results.append(
-            scored(
-                "TLS protocol version",
-                "TLS 1.2 or newer negotiated",
-                meeting=tls_ok,
-                partial=page.tls_version in ("TLSv1.1",) if page.tls_version else False,
-                method=DetectionMethod.CRAWL,
-                detail=f"version={page.tls_version or 'unknown'}",
-                weight=_W,
+        else:
+            cert_ok = page.tls_cert_hostname_ok and (
+                page.tls_cert_days_remaining is None or page.tls_cert_days_remaining > 0
             )
-        )
+            cert_partial = page.tls_cert_hostname_ok and (
+                page.tls_cert_days_remaining is not None and 0 < page.tls_cert_days_remaining <= 30
+            )
+            results.append(
+                scored(
+                    "Certificate hostname",
+                    "TLS certificate CN/SAN matches hostname; not expired",
+                    meeting=cert_ok and not cert_partial,
+                    partial=cert_partial,
+                    method=DetectionMethod.CRAWL,
+                    detail=(
+                        f"hostname_ok={page.tls_cert_hostname_ok}, days={page.tls_cert_days_remaining}, "
+                        f"tls_ok={page.tls_ok}"
+                    ),
+                    weight=_W,
+                )
+            )
+        if not page.tls_version:
+            results.append(
+                not_measured(
+                    "TLS protocol version",
+                    "TLS 1.2 or newer negotiated",
+                    DetectionMethod.CRAWL,
+                    "version=unknown (client did not report TLS version)",
+                )
+            )
+        else:
+            tls_ok = page.tls_version in ("TLSv1.2", "TLSv1.3")
+            results.append(
+                scored(
+                    "TLS protocol version",
+                    "TLS 1.2 or newer negotiated",
+                    meeting=tls_ok,
+                    partial=page.tls_version in ("TLSv1.1",),
+                    method=DetectionMethod.CRAWL,
+                    detail=f"version={page.tls_version}",
+                    weight=_W,
+                )
+            )
         weak_cipher_hosts = [
             row["host"] for row in page.tls_hosts if row.get("weak_cipher") and not row.get("error")
         ]

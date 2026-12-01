@@ -5,7 +5,7 @@ the prioritized narrative shown at the top of each report.
 
 Scoring rules (from the technical design):
 - Each scored parameter earns weight * credit (1.0 Meeting / 0.5 Partial / 0.0 Not Meeting).
-- Manual and Not Measured parameters are excluded from the denominator.
+- Manual, Not Measured, and Not Applicable parameters are excluded from the denominator.
 - Category score = weighted credit / weighted max; final = weighted average of categories.
 """
 
@@ -25,14 +25,14 @@ def score_category(category: CategoryResult) -> CategoryResult:
     earned = 0.0  # Sum of weight * credit over scored parameters
     possible = 0.0  # Sum of weight over scored parameters (the denominator)
     scored_count = 0  # Number of scored parameters
-    manual_count = 0  # Number of Manual/Not Measured parameters (excluded)
+    manual_count = 0  # Number of Manual/Not Measured/Not Applicable parameters (excluded)
 
     for param in category.parameters:  # Iterate every parameter row
         if param.is_scored:  # Only Meeting/Partial/Not Meeting count
             earned += param.weight * RATING_CREDIT[param.rating]  # Add earned credit
             possible += param.weight  # Add to the denominator
             scored_count += 1  # Tally a scored parameter
-        else:  # Manual / Not Measured
+        else:  # Manual / Not Measured / Not Applicable
             manual_count += 1  # Tally an excluded parameter
 
     # Category score is 0-100; a category with no scored parameters scores 0 but is weightless later
@@ -46,7 +46,7 @@ def score_report(report: Report) -> Report:
     """Score every category, then compute the report's final score + grade."""
     total_weighted = 0.0  # Sum of (category weight * category score)
     total_weight = 0.0  # Sum of weights for categories that had scored parameters
-    manual_total = 0  # Total Manual/Not Measured across the report
+    manual_total = 0  # Total excluded (Manual / Not Measured / Not Applicable) across the report
 
     for category in report.categories:  # Score each category in turn
         score_category(category)  # Fill score + counts

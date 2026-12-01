@@ -44,6 +44,7 @@ from app.models import AuditResponse, CategoryResult, ParameterResult, Report  #
 from app.ai_health import attach_ai_search_health
 from app.audit_history import save_audit_snapshot
 from app.scoring import generate_summary, score_report  # Scoring + narrative
+from app.sitemap_audit import audit_sitemap_pages  # Full audit for every sitemap URL
 
 
 # ============================================================================
@@ -179,9 +180,42 @@ class AuditOrchestrator:
             score_report(seo_report)  # SEO scoring
             score_report(geo_report)  # GEO scoring
 
+            # Full page-local SEO/GEO audit for every sitemap URL (indexes expanded).
+            sitemap_coverage = None
+            page_audits = []
+            if self._settings.enable_sitemap_full_audit:
+                await emit("Expanding sitemap and auditing all page URLs…")
+                try:
+                    sitemap_coverage, page_audits = await audit_sitemap_pages(
+                        primary=page,
+                        fetcher=fetcher,
+                        clients=clients,
+                        connection=connection,
+                        seo_report=seo_report,
+                        geo_report=geo_report,
+                        settings=self._settings,
+                        on_progress=on_progress,
+                        run_agent=self._run_agent,
+                    )
+                    # Developer fix hints for any newly worsened parameters.
+                    enrich_report(seo_report, page_url=page_url)
+                    enrich_report(geo_report, page_url=page_url)
+                except Exception as exc:
+                    page.errors.append(f"sitemap full audit failed: {exc}")
+
             # Attach the UI panels (CWV for SEO, citations for GEO)
             seo_report.panel = panels.get("cwv", {})  # Core Web Vitals panel
             geo_report.panel = panels.get("citations", {})  # AI-citation panel
+            if sitemap_coverage is not None:
+                # Surface coverage on both tabs without changing category scoring.
+                seo_report.panel = {
+                    **(seo_report.panel or {}),
+                    "sitemap_coverage": sitemap_coverage.model_dump(),
+                }
+                geo_report.panel = {
+                    **(geo_report.panel or {}),
+                    "sitemap_coverage": sitemap_coverage.model_dump(),
+                }
             attach_ai_search_health(seo_report, geo_report)  # Five-pillar AI Search Health
 
             await emit("Writing executive summaries…")
@@ -211,6 +245,8 @@ class AuditOrchestrator:
                 geo=geo_report,  # GEO report
                 duration_seconds=duration,  # Timing
                 errors=page.errors,  # Non-fatal crawl errors
+                sitemap_coverage=sitemap_coverage,
+                page_audits=page_audits,
             )
 
     @staticmethod

@@ -68,6 +68,14 @@ def para(text: str) -> str:
     return escape(text or "").replace("\n", "<br/>")
 
 
+def _truncate_for_pdf(text: str, *, max_chars: int = 520) -> str:
+    """Prevent ReportLab table cells from exceeding the page frame height."""
+    cleaned = (text or "").strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max_chars - 1].rstrip() + "…"
+
+
 def styles() -> dict[str, ParagraphStyle]:
     base = getSampleStyleSheet()
     return {
@@ -843,13 +851,13 @@ def audit_issue_table(
             "notice": "#CA8A04",
         }.get(severity.lower(), "#222222")
         if new_n > 0:
-            fix_html = _format_developer_fix_html(str(fix))
-            left_html = f'<font color="{sev_hex}"><b>{para(label)}</b></font>'
+            fix_html = _format_developer_fix_html(_truncate_for_pdf(str(fix), max_chars=520))
+            left_html = f'<font color="{sev_hex}"><b>{para(_truncate_for_pdf(str(label), max_chars=160))}</b></font>'
             if fix_html:
                 left_html += f'<br/><font color="#767676">{fix_html}</font>'
             left = Paragraph(left_html, st["issue_name"])
         else:
-            left = Paragraph(para(label), st["issue_name_ok"])
+            left = Paragraph(para(_truncate_for_pdf(str(label), max_chars=160)), st["issue_name_ok"])
         right = Paragraph(para(str(new_count)), st["issue_count"])
         table_data.append([left, right])
 
@@ -967,34 +975,52 @@ def key_metric_block(score_lines: list[str], st: dict) -> list:
     return flow
 
 
-def priority_issues_table(action_items: list[tuple[str, str, str]], st: dict) -> Table:
-    """Tabular priority issues: Issue | Severity | Developer fix (where & what)."""
+def priority_issues_table(
+    action_items: list[tuple[str, str, str]],
+    st: dict,
+    *,
+    fix_heading: str = "Developer fix (where &amp; what)",
+) -> list:
+    """Priority issues as a page-safe table (Issue | Severity | Fix).
+
+    The full developer-fix text is rendered; ReportLab splits the table across
+    pages by row (repeatRows keeps the header on every page). A generous cap
+    only guards against one single row growing taller than a content frame.
+    """
     usable = PAGE_SIZE[0] - 2 * MARGIN
-    table_data: list = [
-        [
-            Paragraph("Issue", st["cell_header"]),
-            Paragraph("Severity", st["cell_header_center"]),
-            Paragraph("Developer fix (where &amp; what)", st["cell_header"]),
-        ]
+    col_widths = [usable * 0.24, usable * 0.13, usable * 0.63]
+    header = [
+        Paragraph("Issue", st["cell_header"]),
+        Paragraph("Severity", st["cell_header_center"]),
+        Paragraph(fix_heading, st["cell_header"]),
     ]
+
+    rows: list = []
     for issue, severity, fix in action_items:
         sev_hex = _SEVERITY_HEX.get(severity.lower(), "#222222")
-        fix_html = _format_developer_fix_html(fix) or "—"
-        table_data.append(
+        issue_text = _truncate_for_pdf(issue, max_chars=300)
+        fix_text = _truncate_for_pdf(fix, max_chars=2000)
+        fix_html = _format_developer_fix_html(fix_text) or "—"
+        rows.append(
             [
-                Paragraph(f'<font color="{sev_hex}"><b>{para(issue)}</b></font>', st["cell"]),
+                Paragraph(f'<font color="{sev_hex}"><b>{para(issue_text)}</b></font>', st["cell"]),
                 Paragraph(f'<font color="{sev_hex}">{para(severity)}</font>', st["cell_center"]),
                 Paragraph(fix_html, st["cell"]),
             ]
         )
+
+    if not rows:
+        return []
+
     table = Table(
-        table_data,
-        colWidths=[usable * 0.24, usable * 0.13, usable * 0.63],
+        [header, *rows],
+        colWidths=col_widths,
         repeatRows=1,
         hAlign="LEFT",
+        splitByRow=1,
     )
-    table.setStyle(_professional_table_style(len(table_data)))
-    return table
+    table.setStyle(_professional_table_style(len(rows) + 1))
+    return [table]
 
 
 def executive_summary(
@@ -1003,10 +1029,12 @@ def executive_summary(
     domain: str,
     report_label: str,
     score_badges: list[tuple[str, float, str | None]] | None = None,
+    score_flow: list | None = None,
     score_lines: list[str] | None = None,
     narrative: str,
     action_items: list[tuple[str, str, str]],
     badge_diameter: float = LARGE_BADGE_DIAMETER,
+    action_fix_heading: str = "Developer fix (where &amp; what)",
 ) -> list:
     """Client-facing summary: large scores, narrative, and priority fixes with Where/Change."""
     del badge_diameter  # unused; large % display replaces circular badges
@@ -1014,7 +1042,10 @@ def executive_summary(
         Paragraph("Executive Summary", st["summary_title"]),
         Paragraph(para(f"{report_label} · {domain}"), st["muted"]),
     ]
-    if score_badges:
+    if score_flow:
+        flow.append(Spacer(1, 0.08 * inch))
+        flow.extend(score_flow)
+    elif score_badges:
         flow.append(Spacer(1, 0.08 * inch))
         flow.extend(score_display_block(score_badges, st))
     if score_lines:
@@ -1027,7 +1058,7 @@ def executive_summary(
     if action_items:
         flow.append(Spacer(1, 0.12 * inch))
         flow.append(Paragraph("Priority issues &amp; developer fixes", st["subsection"]))
-        flow.append(priority_issues_table(action_items, st))
+        flow.extend(priority_issues_table(action_items, st, fix_heading=action_fix_heading))
     elif not narrative and not action_items:
         flow.append(
             Paragraph(

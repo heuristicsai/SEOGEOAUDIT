@@ -29,6 +29,7 @@ class Rating(str, Enum):
     NOT_MEETING = "Not Meeting"  # Zero credit (weight * 0.0)
     MANUAL = "Manual"  # Excluded from score; requires off-site/owner data
     NOT_MEASURED = "Not Measured"  # Automated check could not be performed; excluded from score
+    NOT_APPLICABLE = "Not Applicable"  # Check does not apply to this page type; excluded from score
 
 
 # Maps a scored rating to the fraction of its weight it earns
@@ -82,7 +83,7 @@ class ParameterResult(BaseModel):
 
     name: str  # Human-readable parameter name (e.g. "Title tag")
     what_to_check: str  # Short description of the ideal state, shown in the report
-    rating: Rating  # Meeting / Partial / Not Meeting / Manual / Not Measured
+    rating: Rating  # Meeting / Partial / Not Meeting / Manual / Not Measured / Not Applicable
     method: DetectionMethod  # How this parameter was detected
     confidence: Confidence = Confidence.MEDIUM  # Confidence label for transparency
     weight: float = 1.0  # Relative weight inside its category (default equal weighting)
@@ -99,7 +100,7 @@ class ParameterResult(BaseModel):
     @property
     def is_scored(self) -> bool:
         """True when this parameter counts toward its category score."""
-        # Only Meeting/Partial/Not Meeting contribute; Manual & Not Measured are excluded
+        # Only Meeting/Partial/Not Meeting contribute; Manual / Not Measured / N/A are excluded
         return self.rating in (Rating.MEETING, Rating.PARTIAL, Rating.NOT_MEETING)
 
 
@@ -145,6 +146,29 @@ class AuditRequest(BaseModel):
     url: str = Field(..., description="The page URL to audit, e.g. https://example.com/")
 
 
+class PageAuditSummary(BaseModel):
+    """Per-URL audit outcome for one sitemap page (coverage beyond the landing page)."""
+
+    url: str
+    status_code: int = 0
+    title: str = ""
+    seo_score: float = 0.0
+    geo_score: float = 0.0
+    not_meeting: int = 0
+    partial: int = 0
+    error: str = ""
+
+
+class SitemapCoverage(BaseModel):
+    """How many sitemap URLs received a full page-level SEO/GEO audit."""
+
+    total: int = 0  # Page URLs discovered from sitemap (indexes expanded)
+    audited: int = 0  # Successfully audited (landing + children)
+    failed: int = 0  # Fetch/agent failures
+    skipped: int = 0  # Beyond sitemap_audit_max_pages cap
+    sitemap_url: str = ""  # Root sitemap that was used
+
+
 class AuditResponse(BaseModel):
     """Response of POST /api/audit: both reports plus run metadata."""
 
@@ -155,6 +179,8 @@ class AuditResponse(BaseModel):
     geo: Report  # The GEO report (the other tab)
     duration_seconds: float  # Wall-clock time the audit took
     errors: list[str] = Field(default_factory=list)  # Non-fatal errors collected during the run
+    sitemap_coverage: SitemapCoverage | None = None  # Sitemap-wide page audit coverage
+    page_audits: list[PageAuditSummary] = Field(default_factory=list)  # Per-URL summaries
 
 
 class ReportPdfRequest(BaseModel):
@@ -164,6 +190,7 @@ class ReportPdfRequest(BaseModel):
     duration_seconds: float = 0.0  # Audit duration in seconds
     connected: bool = False  # Whether GA4/GSC connected mode was active
     report: Report  # The SEO or GEO report to export
+    location_effort_only: bool = False  # Compact SEO/GEO PDF: Where + Effort only
 
 
 class SupplementaryPdfRequest(BaseModel):

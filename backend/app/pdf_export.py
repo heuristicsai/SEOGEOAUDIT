@@ -9,6 +9,7 @@ from reportlab.lib.enums import TA_CENTER, TA_LEFT
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import inch
+from reportlab.lib import colors
 from reportlab.platypus import (
     BaseDocTemplate,
     Frame,
@@ -16,11 +17,12 @@ from reportlab.platypus import (
     PageBreak,
     PageTemplate,
     Paragraph,
+    Spacer,
     Table,
     TableStyle,
 )
 
-from app.developer_fixes import developer_fix_text, enrich_report
+from app.developer_fixes import developer_fix_text, developer_location_effort_text, enrich_report
 from app.models import Rating, Report
 from app.pdf_format import fmt_ms, fmt_num, fmt_score
 from app.reference_pdf_layout import (
@@ -32,6 +34,11 @@ from app.reference_pdf_layout import (
     TABLE_HEADER_FG,
     TABLE_RULE,
     TABLE_ZEBRA,
+    SCORE_BAD,
+    SCORE_GOOD,
+    SCORE_WARN,
+    SCORE_WARN_TEXT,
+    ScoreBadge,
     audit_cover,
     audit_generated_label,
     draw_audit_page_decor,
@@ -41,6 +48,8 @@ from app.reference_pdf_layout import (
     styles,
 )
 
+_PDF_HIDDEN_RATINGS = {Rating.MANUAL, Rating.NOT_MEASURED}
+
 
 def build_report_pdf(
     report: Report,
@@ -48,6 +57,7 @@ def build_report_pdf(
     final_url: str,
     duration_seconds: float = 0.0,
     connected: bool = False,
+    location_effort_only: bool = False,
 ) -> bytes:
     """Render `report` as a PDF and return the raw bytes."""
     enrich_report(report, page_url=final_url)
@@ -55,7 +65,11 @@ def build_report_pdf(
     kind_label = "SEO" if report.kind == "seo" else "GEO"
     domain = _host(final_url)
     generated = audit_generated_label()
-    action_items = _action_items(report, page_url=final_url)
+    action_items = _action_items(
+        report,
+        page_url=final_url,
+        location_effort_only=location_effort_only,
+    )
 
     local = _local_styles()
     story: list = []
@@ -78,10 +92,11 @@ def build_report_pdf(
             st,
             domain=domain,
             report_label=f"{kind_label} Audit",
-            score_badges=[(f"{kind_label} score", report.score, report.grade)],
+            score_flow=_score_and_grade_block(report, kind_label, st),
             score_lines=_key_metric_lines(report),
             narrative=_short_overview(report, action_items, kind_label=kind_label),
             action_items=action_items,
+            action_fix_heading="Location &amp; effort" if location_effort_only else "Developer fix (where &amp; what)",
         )
     )
     story.append(section_spacer())
@@ -92,15 +107,14 @@ def build_report_pdf(
         _make_table(
             ["Metric", "Value"],
             [
-                ["Overall score", f"{fmt_score(report.score)} / 100"],
-                ["Grade", report.grade or "—"],
+                ["Overall score", _score_grade_html(report)],
                 ["Audit duration", f"{fmt_num(duration_seconds)} s"],
                 ["Mode", "Connected (GA4/GSC)" if connected else "Public crawl"],
-                ["Manual / not measured", str(report.manual_count)],
             ],
             col_widths=[3.2 * inch, PAGE_SIZE[0] - 2 * MARGIN - 3.2 * inch],
             cell_style=local["cell"],
             header_style=local["cell_header"],
+            raw_html_cols={1},
         )
     )
 
@@ -108,18 +122,18 @@ def build_report_pdf(
     if report.categories:
         story.append(Paragraph("Category scores", st["audit_h2"]))
         cat_rows = [
-            [c.title, f"{fmt_score(c.score)}", str(c.scored_count), str(c.manual_count)]
+            [c.title, f"{fmt_score(c.score)}", str(c.scored_count)]
             for c in report.categories
         ]
         usable = PAGE_SIZE[0] - 2 * MARGIN
         story.append(
             _make_table(
-                ["Category", "Score", "Scored params", "Manual"],
+                ["Category", "Score", "Scored params"],
                 cat_rows,
-                col_widths=[usable * 0.50, usable * 0.16, usable * 0.18, usable * 0.16],
+                col_widths=[usable * 0.60, usable * 0.20, usable * 0.20],
                 cell_style=local["cell"],
                 header_style=local["cell_header"],
-                center_cols={1, 2, 3},
+                center_cols={1, 2},
                 header_center_style=local["cell_header_center"],
                 cell_center_style=local["cell_center"],
             )
@@ -146,6 +160,9 @@ def build_report_pdf(
 
     # --- Category parameter tables ---
     for category in report.categories:
+        visible = [p for p in category.parameters if p.rating not in _PDF_HIDDEN_RATINGS]
+        if not visible:
+            continue
         story.append(section_spacer())
         story.append(
             Paragraph(
@@ -154,7 +171,7 @@ def build_report_pdf(
             )
         )
         table_rows = []
-        for param in category.parameters:
+        for param in visible:
             name = para(param.name)
             if param.method:
                 name = (
@@ -163,11 +180,13 @@ def build_report_pdf(
                     f"{(' · ' + para(param.confidence.value)) if param.confidence else ''}"
                     f"</font>"
                 )
-            if param.rating.value == "Meeting":
+            if location_effort_only:
+                rec = developer_location_effort_text(param, page_url=final_url) or "—"
+            elif param.rating.value == "Meeting":
                 rec = param.detail or "Meeting — no change required."
             else:
                 rec = developer_fix_text(param, page_url=final_url) or param.detail or ""
-                if param.priority and param.rating.value not in ("Manual", "Not Measured"):
+                if param.priority and param.rating.value not in ("Manual", "Not Measured", "Not Applicable"):
                     rec = f"[{param.priority.value}] {rec}"
             table_rows.append(
                 [
@@ -177,10 +196,17 @@ def build_report_pdf(
                     para(rec),
                 ]
             )
+        if not table_rows:
+            continue
         usable = PAGE_SIZE[0] - 2 * MARGIN
         story.append(
             _make_table(
-                ["Parameter", "What to check", "Rating", "Developer fix / Detail"],
+                [
+                    "Parameter",
+                    "What to check",
+                    "Rating",
+                    "Location & effort" if location_effort_only else "Developer fix / Detail",
+                ],
                 table_rows,
                 col_widths=[usable * 0.22, usable * 0.22, usable * 0.12, usable * 0.44],
                 cell_style=local["cell"],
@@ -193,6 +219,61 @@ def build_report_pdf(
         )
 
     return _render(story, domain=domain, generated=generated, title=f"{kind_label} Audit Report")
+
+
+def _grade_palette(grade: str) -> tuple[colors.Color, colors.Color, str]:
+    """Screen-matching A/B green, C/D amber, F red."""
+    if grade in ("A", "B"):
+        return SCORE_GOOD, colors.white, "#2ECC71"
+    if grade in ("C", "D"):
+        return SCORE_WARN, SCORE_WARN_TEXT, "#F1C40F"
+    return SCORE_BAD, colors.white, "#E74C3C"
+
+
+def _score_grade_html(report: Report) -> str:
+    grade = report.grade or "—"
+    _, _, hex_color = _grade_palette(grade)
+    return (
+        f"<font color='{hex_color}'><b>{fmt_score(report.score)} / 100"
+        f"&nbsp;&nbsp;·&nbsp;&nbsp;Grade {para(grade)}</b></font>"
+    )
+
+
+def _score_and_grade_block(report: Report, kind_label: str, st: dict) -> list:
+    """Circle badge (same as screen) plus score and grade in the same color."""
+    grade = report.grade or "F"
+    fill, _, _hex = _grade_palette(grade)
+    badge = ScoreBadge(report.score, grade, diameter=0.95 * inch)
+    label = Paragraph(para(f"{kind_label} score"), st["score_label"])
+    line_style = ParagraphStyle(
+        "SeoGeoScoreGrade",
+        parent=st["score_value"],
+        textColor=fill,
+        fontSize=28,
+        leading=32,
+        spaceAfter=0,
+    )
+    line = Paragraph(
+        f"{float(report.score):.0f} / 100&nbsp;&nbsp;·&nbsp;&nbsp;Grade {para(grade)}",
+        line_style,
+    )
+    table = Table(
+        [[badge, [label, line]]],
+        colWidths=[1.15 * inch, PAGE_SIZE[0] - 2 * MARGIN - 1.15 * inch],
+        hAlign="LEFT",
+    )
+    table.setStyle(
+        TableStyle(
+            [
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                ("TOPPADDING", (0, 0), (-1, -1), 0),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+            ]
+        )
+    )
+    return [table]
 
 
 def _render(story: list, *, domain: str, generated: str, title: str) -> bytes:
@@ -343,13 +424,23 @@ def _key_metric_lines(report: Report) -> list[str]:
 
 def _short_overview(
     report: Report,
-    action_items: list[tuple[str, str, str]],
+    _action_items: list[tuple[str, str, str]],
     *,
     kind_label: str,
 ) -> str:
-    high = sum(1 for _, severity, _ in action_items if severity.lower() in ("not meeting", "error", "errors"))
-    moderate = sum(1 for _, severity, _ in action_items if severity.lower() in ("partial", "warning", "warnings"))
-    total = len(action_items)
+    high = sum(
+        1
+        for category in report.categories
+        for param in category.parameters
+        if param.rating == Rating.NOT_MEETING
+    )
+    moderate = sum(
+        1
+        for category in report.categories
+        for param in category.parameters
+        if param.rating == Rating.PARTIAL
+    )
+    total = high + moderate
     grade_bit = f" (grade {report.grade})" if report.grade else ""
     parts = [f"{kind_label} score is {float(report.score):.0f}%{grade_bit}."]
     if total == 0:
@@ -376,19 +467,25 @@ def _short_overview(
 def _action_items(
     report: Report,
     *,
-    limit: int = 10,
+    limit: int | None = None,
     page_url: str = "",
+    location_effort_only: bool = False,
 ) -> list[tuple[str, str, str]]:
+    """Every Not Meeting then Partial row (same set the UI tables show)."""
     order = {Rating.NOT_MEETING: 0, Rating.PARTIAL: 1}
     candidates: list[tuple[int, str, str, str]] = []
     for category in report.categories:
         for param in category.parameters:
             if param.rating not in order:
                 continue
-            fix = developer_fix_text(param, page_url=page_url) or param.recommendation or param.detail
+            if location_effort_only:
+                fix = developer_location_effort_text(param, page_url=page_url) or "—"
+            else:
+                fix = developer_fix_text(param, page_url=page_url) or param.recommendation or param.detail
             candidates.append((order[param.rating], param.name, param.rating.value, fix))
-    candidates.sort(key=lambda item: item[0])
-    return [(name, rating, fix) for _, name, rating, fix in candidates[:limit]]
+    candidates.sort(key=lambda item: (item[0], item[1].lower()))
+    rows = [(name, rating, fix) for _, name, rating, fix in candidates]
+    return rows if limit is None else rows[:limit]
 
 
 def _host(final_url: str) -> str:

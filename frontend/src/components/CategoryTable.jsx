@@ -12,9 +12,15 @@ function ratingClass(rating) {
       return "pill not-meeting"; // Red
     case "Manual":
       return "pill manual"; // Grey
+    case "Not Applicable":
+      return "pill not-applicable"; // Neutral
     default:
       return "pill not-measured"; // Grey (Not Measured)
   }
+}
+
+function isExcluded(rating) {
+  return rating === "Manual" || rating === "Not Measured" || rating === "Not Applicable";
 }
 
 export default function CategoryTable({ category }) {
@@ -37,10 +43,9 @@ export default function CategoryTable({ category }) {
         </thead>
         <tbody>
           {category.parameters.map((p, idx) => (
-            // Manual/Not Measured rows are visually de-emphasised (excluded from score)
             <tr
               key={idx}
-              className={p.rating === "Manual" || p.rating === "Not Measured" ? "excluded" : ""}
+              className={isExcluded(p.rating) ? "excluded" : ""}
             >
               <td>
                 <div className="param-name">{p.name}</div>

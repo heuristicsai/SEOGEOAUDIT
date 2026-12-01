@@ -22,8 +22,9 @@ _FIX_CATALOG: dict[str, tuple[str, str]] = {
     "sitemap.xml": (
         "{origin}/sitemap.xml or the Sitemap: URL in robots.txt (often /sitemap_index.xml)",
         "Publish an XML sitemap (or sitemap index) listing canonical HTTPS URLs with "
-        "<lastmod> dates. Ensure Cloudflare/WAF allows crawlers to fetch the XML "
-        "(HTTP 200, application/xml — not a JS challenge page).",
+        "<lastmod> dates. Ensure Cloudflare/WAF allows the auditor: allowlist header "
+        "X-SEO-GEO-Auditor or skip JS challenge for /robots.txt and /sitemap*.xml "
+        "(HTTP 200, application/xml).",
     ),
     "XML sitemap index": (
         "Sitemap index URL declared in robots.txt (e.g. {origin}/sitemap_index.xml)",
@@ -70,7 +71,11 @@ _FIX_CATALOG: dict[str, tuple[str, str]] = {
     ),
     "Title tag": (
         "HTML <head> on {page}: <title>",
-        "Set a unique, descriptive title (~50–60 characters) that matches the primary intent.",
+        "Set a unique 50–60 character title that includes the Organization/OG brand name.",
+    ),
+    "Organization alternate names": (
+        "JSON-LD Organization/LocalBusiness on {page}: alternateName",
+        "Add alternateName for brand variants people search (or put the schema name verbatim in the title).",
     ),
     "Title too long": (
         "HTML <head> on {page}: <title>",
@@ -147,6 +152,14 @@ _FIX_CATALOG: dict[str, tuple[str, str]] = {
     "Server response time": (
         "Origin/hosting TTFB for {page}",
         "Improve server/TTFB (caching, leaner backend, closer edge, fewer blocking origin calls).",
+    ),
+    "TTFB (our crawl)": (
+        "Origin/hosting TTFB for {page}",
+        "Improve server/TTFB (caching, leaner backend, closer edge, fewer blocking origin calls).",
+    ),
+    "TTFB (PageSpeed lab)": (
+        "Origin/CDN TTFB measured by PageSpeed Insights for {page}",
+        "Improve lab TTFB (caching, leaner backend, closer edge, fewer blocking origin calls).",
     ),
     "HTTPS / SSL": (
         "TLS certificate and HTTPS redirect at the host/CDN for {host}",
@@ -265,8 +278,28 @@ def _format_template(template: str, *, page_url: str) -> str:
     return template.format(origin=origin, page=page_url or origin, host=host, path=path)
 
 
+def _truncate_text(text: str, *, max_chars: int = 420) -> str:
+    """Keep PDF/UI evidence blocks from exploding into page-breaking lengths."""
+    cleaned = (text or "").strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max_chars - 1].rstrip() + "…"
+
+
 def _sample_urls(param: ParameterResult, *, limit: int = 5) -> list[str]:
     evidence = param.evidence or {}
+    failures = evidence.get("sitemap_page_failures")
+    if isinstance(failures, list) and failures:
+        urls: list[str] = []
+        for item in failures:
+            if isinstance(item, dict) and item.get("url"):
+                urls.append(str(item["url"]))
+            elif isinstance(item, str) and item.startswith("http"):
+                urls.append(item)
+            if len(urls) >= limit:
+                break
+        if urls:
+            return urls
     for key in ("broken_sample", "sample", "urls", "pages", "locs"):
         value = evidence.get(key)
         if isinstance(value, list) and value:
@@ -276,41 +309,121 @@ def _sample_urls(param: ParameterResult, *, limit: int = 5) -> list[str]:
     return []
 
 
-def infer_fix_where(param: ParameterResult, *, page_url: str = "") -> str:
-    """Infer a developer location for the change."""
-    if param.fix_where:
-        return param.fix_where
-    page_url = page_url or ""
-    catalog = _FIX_CATALOG.get(param.name)
-    if catalog:
-        return _format_template(catalog[0], page_url=page_url)
+def _sitemap_failure_count(param: ParameterResult) -> int:
+    failures = (param.evidence or {}).get("sitemap_page_failures")
+    return len(failures) if isinstance(failures, list) else 0
 
+
+def _format_url_list(urls: list[str], *, total: int | None = None, limit: int = 4) -> str:
+    """Compact exact-URL list for Where/Affected lines."""
+    shown = [u for u in urls if u][:limit]
+    if not shown:
+        return ""
+    total = total if total is not None else len(shown)
+    text = "; ".join(shown)
+    if total > len(shown):
+        text += f" (+{total - len(shown)} more)"
+    return text
+
+
+def _affected_pages(param: ParameterResult, *, page_url: str = "", limit: int = 4) -> tuple[list[str], int]:
+    """Exact page URLs for Where, including landing page when it also failed."""
+    samples = _sample_urls(param, limit=max(limit, 8))
+    total = _sitemap_failure_count(param) or len(samples)
+    landing = (page_url or "").rstrip("/")
+    if landing and param.rating in (Rating.NOT_MEETING, Rating.PARTIAL):
+        normalized = {u.rstrip("/") for u in samples}
+        if landing not in normalized:
+            samples = [page_url, *samples]
+            total += 1
+    return samples[:limit], total
+
+
+def _where_on_pages(
+    prefix: str,
+    param: ParameterResult,
+    *,
+    fallback_url: str,
+    page_url: str = "",
+) -> str:
+    """Build a Where line that names exact sitemap page URLs when available."""
+    samples, total = _affected_pages(param, page_url=page_url, limit=4)
+    if samples:
+        listed = _format_url_list(samples, total=total, limit=4)
+        return f"{prefix}: {listed}"
+    return f"{prefix} {fallback_url}".strip()
+
+
+def infer_fix_where(param: ParameterResult, *, page_url: str = "") -> str:
+    """Infer a developer location for the change.
+
+    When sitemap-wide audits recorded failing pages, Where names those exact URLs
+    instead of only the landing-page URL used for the primary audit.
+    """
+    page_url = page_url or ""
+    multi_page = _sitemap_failure_count(param) > 0
+    samples, _total = _affected_pages(param, page_url=page_url, limit=4)
+    focus_url = samples[0] if samples else page_url
+
+    # Stale fix_where from the landing pass must not hide multi-page targets.
+    if param.fix_where and not multi_page:
+        return param.fix_where
+
+    catalog = _FIX_CATALOG.get(param.name)
     name = param.name.lower()
-    origin = _origin(page_url) or page_url or "the audited site"
-    if "robots" in name:
+    origin = _origin(focus_url or page_url) or page_url or "the audited site"
+
+    # Site-global artifacts stay origin-scoped (not per content page).
+    if "robots" in name and "meta" not in name:
         return f"{origin}/robots.txt"
-    if "sitemap" in name:
+    if name.startswith("sitemap") or name == "xml sitemap index":
         return f"{origin}/sitemap.xml (or Sitemap: URL in robots.txt)"
     if "llms" in name:
         return f"{origin}/llms.txt"
-    if "schema" in name or "json-ld" in name:
-        return f"JSON-LD on {page_url or origin}"
-    if "meta" in name or "title" in name or "canonical" in name or "viewport" in name or "og /" in name:
-        return f"HTML <head> on {page_url or origin}"
     if "header" in name or "tls" in name or "https" in name or "certificate" in name:
-        return f"CDN/origin TLS & header config for {_host(page_url) or 'the site'}"
+        return f"CDN/origin TLS & header config for {_host(focus_url or page_url) or 'the site'}"
+
+    if multi_page and samples:
+        if "schema" in name or "json-ld" in name:
+            return _where_on_pages(
+                "JSON-LD on", param, fallback_url=focus_url or origin, page_url=page_url
+            )
+        if "meta" in name or "title" in name or "canonical" in name or "viewport" in name or "og /" in name:
+            return _where_on_pages(
+                "HTML <head> on", param, fallback_url=focus_url or origin, page_url=page_url
+            )
+        if "image" in name or "asset" in name or "link" in name or "h1" in name or "heading" in name:
+            return _where_on_pages(
+                "Page markup on", param, fallback_url=focus_url or origin, page_url=page_url
+            )
+        if "word count" in name or "content" in name or "answer" in name or "extract" in name:
+            return _where_on_pages(
+                "Page content on", param, fallback_url=focus_url or origin, page_url=page_url
+            )
+        return _where_on_pages(
+            "Page / template on", param, fallback_url=focus_url or origin, page_url=page_url
+        )
+
+    if catalog:
+        return _format_template(catalog[0], page_url=focus_url or page_url)
+
+    if "schema" in name or "json-ld" in name:
+        return f"JSON-LD on {focus_url or origin}"
+    if "meta" in name or "title" in name or "canonical" in name or "viewport" in name or "og /" in name:
+        return f"HTML <head> on {focus_url or origin}"
     if "image" in name or "asset" in name or "link" in name:
-        samples = _sample_urls(param)
         if samples:
-            return "Affected URLs: " + ", ".join(samples)
-        return f"Page markup / linked resources on {page_url or origin}"
-    return f"Page / template for {page_url or origin}"
+            return "Affected URLs: " + _format_url_list(samples, total=_sitemap_failure_count(param) or len(samples))
+        return f"Page markup / linked resources on {focus_url or origin}"
+    return f"Page / template for {focus_url or origin}"
 
 
 def infer_fix_change(param: ParameterResult, *, page_url: str = "") -> str:
     """Infer a concrete change instruction."""
     if param.recommendation and not _looks_like_raw_evidence(param.recommendation):
-        return param.recommendation
+        # Strip accidental per-page recommendation concatenations from older merges.
+        rec = param.recommendation.split(" | http")[0].strip()
+        return _truncate_text(rec, max_chars=360)
     catalog = _FIX_CATALOG.get(param.name)
     if catalog:
         return _format_template(catalog[1], page_url=page_url)
@@ -335,16 +448,29 @@ def _looks_like_raw_evidence(text: str) -> bool:
 
 def developer_fix_text(param: ParameterResult, *, page_url: str = "") -> str:
     """Build a multi-line developer fix block for PDFs and UI."""
-    if param.rating == Rating.MEETING:
+    if param.rating in (Rating.MEETING, Rating.NOT_APPLICABLE):
         return ""
     where = infer_fix_where(param, page_url=page_url)
     change = infer_fix_change(param, page_url=page_url)
     lines = [f"Where: {where}", f"Change: {change}"]
     if param.detail and param.detail.strip() and param.detail.strip() != change:
-        lines.append(f"Evidence: {param.detail.strip()}")
-    samples = _sample_urls(param)
-    if samples and "Affected URLs:" not in where:
-        lines.append("Affected URLs: " + ", ".join(samples))
+        lines.append(f"Evidence: {_truncate_text(param.detail, max_chars=360)}")
+    # Avoid duplicating URLs when Where already lists exact sitemap pages.
+    if _sitemap_failure_count(param) == 0:
+        samples = _sample_urls(param, limit=5)
+        if samples and "Affected URLs:" not in where and ": http" not in where:
+            lines.append("Affected URLs: " + _format_url_list(samples, limit=5))
+    if param.effort:
+        lines.append(f"Effort: {param.effort}")
+    return "\n".join(lines)
+
+
+def developer_location_effort_text(param: ParameterResult, *, page_url: str = "") -> str:
+    """Where + Effort only — used by the compact location/effort SEO PDF."""
+    if param.rating in (Rating.MEETING, Rating.NOT_APPLICABLE):
+        return ""
+    where = infer_fix_where(param, page_url=page_url)
+    lines = [f"Where: {where}"]
     if param.effort:
         lines.append(f"Effort: {param.effort}")
     return "\n".join(lines)
@@ -352,8 +478,9 @@ def developer_fix_text(param: ParameterResult, *, page_url: str = "") -> str:
 
 def enrich_parameter(param: ParameterResult, *, page_url: str = "") -> ParameterResult:
     """Fill fix_where and strengthen empty/weak recommendations in place."""
-    if param.rating == Rating.MEETING:
+    if param.rating in (Rating.MEETING, Rating.NOT_APPLICABLE):
         return param
+    # Always refresh Where after sitemap merges so exact page URLs replace the landing URL.
     param.fix_where = infer_fix_where(param, page_url=page_url)
     if not param.recommendation or _looks_like_raw_evidence(param.recommendation):
         param.recommendation = infer_fix_change(param, page_url=page_url)

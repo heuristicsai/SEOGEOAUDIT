@@ -61,11 +61,23 @@ export async function runAudit(url, onProgress) {
 }
 
 // POST one report to /api/report/pdf and trigger a browser download.
-export async function downloadReportPdf({ final_url, duration_seconds, connected, report }) {
+export async function downloadReportPdf({
+  final_url,
+  duration_seconds,
+  connected,
+  report,
+  location_effort_only = false,
+}) {
   const response = await fetch("/api/report/pdf", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ final_url, duration_seconds, connected, report }),
+    body: JSON.stringify({
+      final_url,
+      duration_seconds,
+      connected,
+      report,
+      location_effort_only,
+    }),
   });
 
   if (!response.ok) {
@@ -83,19 +95,7 @@ export async function downloadReportPdf({ final_url, duration_seconds, connected
     throw new Error(message);
   }
 
-  const blob = await response.blob();
-  const disposition = response.headers.get("Content-Disposition") || "";
-  const match = disposition.match(/filename="([^"]+)"/);
-  const filename = match ? match[1] : `${report.kind}-audit.pdf`;
-
-  const blobUrl = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = blobUrl;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  URL.revokeObjectURL(blobUrl);
+  await startHttpPdfDownload(response);
 }
 
 // POST supplementary reference PDF and trigger a browser download.
@@ -124,17 +124,18 @@ export async function downloadSupplementaryPdf({
     throw new Error(message);
   }
 
-  const blob = await response.blob();
-  const disposition = response.headers.get("Content-Disposition") || "";
-  const match = disposition.match(/filename="([^"]+)"/);
-  const filename = match ? match[1] : `${kind}.pdf`;
+  await startHttpPdfDownload(response);
+}
 
-  const blobUrl = URL.createObjectURL(blob);
+async function startHttpPdfDownload(response) {
+  const data = await response.json();
+  if (!data || !data.token) {
+    throw new Error("PDF download failed: the server did not return a file link.");
+  }
   const link = document.createElement("a");
-  link.href = blobUrl;
-  link.download = filename;
+  link.href = `/api/report/download/${encodeURIComponent(data.token)}`;
+  link.download = data.filename || "report.pdf";
   document.body.appendChild(link);
   link.click();
   link.remove();
-  URL.revokeObjectURL(blobUrl);
 }

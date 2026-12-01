@@ -7,5 +7,13 @@
   "heuristicsaisolutions.com": {
     "gsc_site_url": "sc-domain:heuristicsaisolutions.com",
     "ga4_property_id": "540517100"
+  },
+  "barringtonprimarycare.com": {
+    "gsc_site_url": "sc-domain:barringtonprimarycare.com",
+    "ga4_property_id": "557508758"
+  },
+  "preventativemedbyscience.com": {
+    "gsc_site_url": "sc-domain:preventativemedbyscience.com",
+    "ga4_property_id": "558219877"
   }
 }

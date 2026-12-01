@@ -130,6 +130,47 @@ body {
   font-size: 14px; /* Small */
   margin: 10px 0 18px; /* Spacing */
 }
+.page-coverage {
+  margin: 0 0 16px; /* Space before downloads */
+  padding: 12px 16px; /* Panel padding */
+  border-radius: var(--radius); /* Match other panels */
+  background: var(--panel); /* Dark panel */
+  border: 1px solid #2a3658; /* Subtle border */
+  color: var(--text); /* Readable */
+}
+.page-coverage summary {
+  cursor: pointer; /* Expandable */
+  font-weight: 600; /* Emphasise */
+  color: var(--text); /* Readable */
+}
+.page-coverage-table-wrap {
+  overflow-x: auto; /* Keep table usable on narrow screens */
+  margin-top: 12px; /* Space under summary */
+}
+.page-coverage-table {
+  width: 100%; /* Full width */
+  border-collapse: collapse; /* Clean grid */
+  font-size: 13px; /* Compact */
+}
+.page-coverage-table th,
+.page-coverage-table td {
+  text-align: left; /* Standard reading */
+  padding: 8px 10px; /* Comfortable cells */
+  border-bottom: 1px solid #2a3658; /* Row separators */
+  vertical-align: top; /* Multi-line URL/title */
+}
+.page-coverage-table a {
+  color: var(--accent); /* Link accent */
+  word-break: break-all; /* Long URLs */
+}
+.page-coverage-title {
+  color: var(--muted); /* Secondary */
+  margin-top: 4px; /* Under URL */
+}
+.page-coverage-error {
+  color: #f87171; /* Failure signal */
+  margin-top: 4px; /* Under URL */
+}
 .download-bar {
   display: flex; /* Label + buttons on one row */
   flex-wrap: wrap; /* Wrap on narrow screens */
@@ -436,7 +477,8 @@ tr.excluded {
   color: var(--bad); /* Red text */
 }
 .pill.manual,
-.pill.not-measured {
+.pill.not-measured,
+.pill.not-applicable {
   background: var(--panel-2); /* Neutral */
   color: var(--muted); /* Muted */
 }

@@ -3,8 +3,18 @@
 This module owns all page I/O and all DOM-to-data extraction:
   1. PageContext  - the data object every agent reads from
   2. parser       - pure BeautifulSoup -> structured fields (no I/O)
-  3. Fetcher      - httpx fetch with Cloudflare bypass (Playwright session,
-                    then Firecrawl for critical bodies) + robots/sitemap/llms + crawl
+  3. Fetcher      - Cloudflare-aware fetch ladder for the site family
+                    (httpx → browser-UA retry → Playwright → Firecrawl) plus
+                    robots/sitemap/llms + shallow crawl
+
+Cloudflare access strategy (no site hardcoding) — measure parameters, do not skip them:
+  1. curl_cffi Chrome TLS impersonation (passive CF allow)
+  2. httpx with browser UA + X-SEO-GEO-Auditor identity header
+  3. Playwright JS clearance → reuse cf_clearance cookies on HTTP clients
+  4. Firecrawl for critical bodies if still challenged
+  - Escalation applies to the audited eTLD+1 site family (staging/www/prod)
+  - Discovery prefers same-origin sitemap/robots paths before off-host declarations
+  - CF 52x = origin down (not a bot block); unresolved challenges stay Not Meeting
 
 Agents are pure consumers of the resulting PageContext plus their own API calls,
 which keeps each agent small and independently testable.
@@ -14,6 +24,7 @@ from __future__ import annotations  # Forward references for typing
 
 import asyncio  # Concurrency primitives for parallel fetching
 import json  # Parse JSON-LD script blocks
+import re  # JSON-LD recovery from RSC / hidden HTML
 import time  # Measure time-to-first-byte
 import xml.etree.ElementTree as ET  # Parse sitemap XML
 from dataclasses import dataclass, field  # Lightweight containers
@@ -48,10 +59,11 @@ class SitemapInfo:
     exists: bool = False  # Whether any sitemap was found
     is_index: bool = False  # Whether the sitemap is a <sitemapindex>
     url: str = ""  # The sitemap URL that was used
-    url_count: int = 0  # Number of <loc> URLs discovered
+    url_count: int = 0  # Number of <loc> URLs discovered (index children or page locs)
     lastmod_count: int = 0  # How many entries carried a <lastmod>
     sub_sitemaps: list[str] = field(default_factory=list)  # Child sitemaps when an index
-    locs: list[str] = field(default_factory=list)  # Sampled <loc> URLs from the sitemap
+    locs: list[str] = field(default_factory=list)  # Page <loc> URLs (indexes expanded)
+    page_urls: list[str] = field(default_factory=list)  # Origin-rewritten page URLs for full audit
     http_loc_count: int = 0  # HTTP locs when the site is served over HTTPS
     loc_status: dict[str, int] = field(default_factory=dict)  # loc url -> HTTP status
     blocked: bool = False  # True when bot protection blocked sitemap fetch
@@ -306,23 +318,84 @@ def _parse_markup_flags(ctx: PageContext, soup: BeautifulSoup) -> None:
     ctx.has_meta_refresh = refresh is not None and bool(refresh.get("content"))
 
 
+def _ingest_jsonld(ctx: PageContext, data) -> None:
+    """Add a parsed JSON-LD value (object, list, or @graph) to the page context."""
+    if isinstance(data, list):
+        ctx.jsonld.extend(d for d in data if isinstance(d, dict))
+    elif isinstance(data, dict) and "@graph" in data:
+        graph = data.get("@graph")
+        if isinstance(graph, list):
+            ctx.jsonld.extend(d for d in graph if isinstance(d, dict))
+        elif isinstance(graph, dict):
+            ctx.jsonld.append(graph)
+        rest = {k: v for k, v in data.items() if k != "@graph"}
+        if rest.get("@type"):
+            ctx.jsonld.append(rest)
+    elif isinstance(data, dict):
+        ctx.jsonld.append(data)
+
+
+def _coerce_jsonld(text: str):
+    """Parse JSON-LD text, tolerating comments and HTML-escaped quotes."""
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    raw = re.sub(r"<!--.*?-->", "", raw, flags=re.S)
+    raw = raw.replace("&quot;", '"').replace("&#34;", '"').replace("&amp;", "&")
+    for candidate in (raw, raw[raw.find("{") : raw.rfind("}") + 1] if "{" in raw else ""):
+        if not candidate:
+            continue
+        try:
+            return json.loads(candidate)
+        except Exception:
+            continue
+    return None
+
+
+def _extract_schema_objects(html: str) -> list:
+    """Pull schema.org JSON objects out of raw HTML (RSC / hidden streams)."""
+    found: list = []
+    for match in re.finditer(r'"@context"\s*:\s*"https?://schema\.org"', html or "", re.I):
+        start = html.rfind("{", 0, match.start())
+        if start < 0:
+            continue
+        depth = 0
+        for idx in range(start, len(html)):
+            char = html[idx]
+            if char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    data = _coerce_jsonld(html[start : idx + 1])
+                    if isinstance(data, (dict, list)):
+                        found.append(data)
+                    break
+    return found
+
+
 def _parse_jsonld(ctx: PageContext, soup: BeautifulSoup) -> None:
-    """Parse every <script type=application/ld+json> block into ctx.jsonld."""
-    for script in soup.find_all("script", type="application/ld+json"):  # Iterate JSON-LD scripts
-        text = script.string or script.get_text()  # Raw JSON text
-        if not text:  # Empty script body
-            continue  # Nothing to parse
-        try:  # JSON-LD is frequently malformed in the wild
-            data = json.loads(text)  # Parse the JSON
-        except Exception:  # Malformed JSON
-            continue  # Skip this block
-        # JSON-LD may be a single object, a list, or a @graph wrapper
-        if isinstance(data, list):  # A list of entities
-            ctx.jsonld.extend(d for d in data if isinstance(d, dict))  # Add each dict
-        elif isinstance(data, dict) and "@graph" in data:  # A graph container
-            ctx.jsonld.extend(d for d in data["@graph"] if isinstance(d, dict))  # Add graph items
-        elif isinstance(data, dict):  # A single entity
-            ctx.jsonld.append(data)  # Add it directly
+    """Parse JSON-LD from script tags and Next.js/RSC hidden markup."""
+    scripts = soup.find_all("script", type=lambda t: t and "ld+json" in str(t).lower())
+    for script in scripts:
+        data = _coerce_jsonld(script.string or script.get_text() or "")
+        if data is not None:
+            _ingest_jsonld(ctx, data)
+    if ctx.jsonld:
+        return
+    raw = ctx.html or ctx.raw_html or ""
+    for m in re.finditer(
+        r"<script[^>]*type=['\"][^'\"]*ld\+json[^'\"]*['\"][^>]*>(.*?)</script>",
+        raw,
+        re.I | re.S,
+    ):
+        data = _coerce_jsonld(m.group(1))
+        if data is not None:
+            _ingest_jsonld(ctx, data)
+    if ctx.jsonld:
+        return
+    for data in _extract_schema_objects(raw):
+        _ingest_jsonld(ctx, data)
 
 
 # ============================================================================
@@ -505,8 +578,24 @@ def _tls_inspect_host(hostname: str) -> dict:
 
 
 def registrable_host(netloc: str) -> str:
-    """Return a host key that treats www and non-www as the same site."""
-    return netloc.lower().removeprefix("www.")
+    """Return a host key that treats www and non-www as the same host label."""
+    return netloc.lower().split("@")[-1].split(":")[0].removeprefix("www.")
+
+
+# Multi-part public suffixes (generic — not brand/site specific).
+_MULTIPART_SECOND_LEVEL = frozenset({"co", "com", "net", "org", "gov", "ac", "edu", "ltd", "plc"})
+
+
+def site_family(netloc: str) -> str:
+    """Approx eTLD+1 so staging/www/prod share one escalation scope (no site hardcoding)."""
+    host = registrable_host(netloc)
+    parts = [p for p in host.split(".") if p]
+    if len(parts) <= 2:
+        return ".".join(parts)
+    # example.co.uk / example.com.au
+    if len(parts) >= 3 and parts[-2] in _MULTIPART_SECOND_LEVEL and len(parts[-1]) == 2:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:])
 
 
 def normalise_url(url: str) -> str:
@@ -517,37 +606,49 @@ def normalise_url(url: str) -> str:
     return url  # Normalised URL
 
 
-# Realistic browser UA for Cloudflare bypass (auditor UA is often challenged).
+# Browser-compatible UA used for Cloudflare escalation (custom bot UAs are often challenged).
 _BROWSER_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/131.0.0.0 Safari/537.36"
 )
 
-_CF_BODY_MARKERS = (
-    "attention required",
+_BROWSER_ACCEPT = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+
+# Strong JS/WAF challenge markers only (avoid CSP strings / generic "access denied" copy).
+_CF_CHALLENGE_MARKERS = (
     "just a moment",
     "cf-browser-verification",
     "challenge-platform",
     "cdn-cgi/challenge",
-    "cloudflare ray id",
     "checking your browser",
     "enable javascript and cookies to continue",
-    "cf-chl",
-    "cf-error-details",
+    "cf-chl-",
+    "cf-chl/",
     "error code 1020",
     "error code 1015",
-    "access denied",
     "sorry, you have been blocked",
     "blocked by security policy",
+    "attention required! | cloudflare",
 )
 
 # Soft-block statuses often returned by Cloudflare/WAF instead of a real page error.
 # (503 is only treated as a bot block when CF challenge headers/body are present.)
 _BOT_SOFT_BLOCK_STATUSES = frozenset({401, 403, 429})
 
+# Cloudflare 52x = origin/infrastructure failure (not a JS/bot challenge).
+# These pages often still include "Cloudflare Ray ID" in the HTML body.
+_CF_ORIGIN_ERROR_STATUSES = frozenset(range(520, 528))
+
 # Sentinel status: URL could not be verified because of bot protection (not a site 4xx/5xx).
 STATUS_BOT_BLOCKED = -403
+
+# Fetch classification — single source of truth for CF/WAF handling.
+FETCH_OK = "ok"
+FETCH_BOT_CHALLENGE = "bot_challenge"
+FETCH_ORIGIN_ERROR = "origin_error"
+FETCH_HTTP_ERROR = "http_error"
+FETCH_TRANSPORT_ERROR = "transport_error"
 
 
 def is_http_error_status(status: int) -> bool:
@@ -578,6 +679,7 @@ class FetchResult:
     history: list[tuple[str, int]] = field(default_factory=list)
     blocked: bool = False
     via: str = "httpx"
+    fetch_class: str = FETCH_OK
 
 
 def _is_challenge_body(text: str) -> bool:
@@ -585,7 +687,27 @@ def _is_challenge_body(text: str) -> bool:
     if not text:
         return False
     lower = text[:8000].lower()
-    return any(marker in lower for marker in _CF_BODY_MARKERS)
+    if any(marker in lower for marker in _CF_CHALLENGE_MARKERS):
+        return True
+    # Ray ID alone is not enough (origin-error pages include it); need challenge chrome.
+    if "cloudflare ray id" in lower and (
+        "cf-browser-verification" in lower
+        or "challenge-platform" in lower
+        or "cdn-cgi/challenge" in lower
+        or "just a moment" in lower
+        or "attention required" in lower
+    ):
+        return True
+    return False
+
+
+def _is_cloudflare_origin_error(status_code: int, text: str = "") -> bool:
+    """True for Cloudflare 52x origin failures (timeout, SSL, unreachable, etc.)."""
+    if status_code in _CF_ORIGIN_ERROR_STATUSES:
+        return True
+    # Bare/edge bodies like "error code: 522" (status sometimes missing from intermediaries).
+    sample = (text or "")[:2000].lower()
+    return "error code" in sample and any(f"52{i}" in sample for i in range(8))
 
 
 def _has_cloudflare_headers(headers: dict[str, str] | None) -> bool:
@@ -599,17 +721,54 @@ def _has_cloudflare_headers(headers: dict[str, str] | None) -> bool:
     )
 
 
-def _is_challenge_response(status_code: int, text: str, headers: dict[str, str] | None = None) -> bool:
-    """Return True when status/body/headers indicate bot protection."""
+def classify_fetch(
+    status_code: int,
+    text: str = "",
+    headers: dict[str, str] | None = None,
+    *,
+    blocked: bool = False,
+) -> str:
+    """Classify a response for crawl/reporting (single CF strategy entry point)."""
     headers = headers or {}
-    if _is_challenge_body(text):
-        return True
+    if blocked and not status_code and not text:
+        return FETCH_TRANSPORT_ERROR
+    if _is_cloudflare_origin_error(status_code, text):
+        return FETCH_ORIGIN_ERROR
+    if blocked or _is_challenge_body(text):
+        return FETCH_BOT_CHALLENGE
     if status_code in (*_BOT_SOFT_BLOCK_STATUSES, 503) and _has_cloudflare_headers(headers):
-        return True
+        return FETCH_BOT_CHALLENGE
     # Empty/short deny bodies are typical of edge blocks without an HTML challenge page.
     if status_code in _BOT_SOFT_BLOCK_STATUSES and len((text or "").strip()) < 64:
-        return True
-    return False
+        return FETCH_BOT_CHALLENGE
+    if not status_code:
+        return FETCH_TRANSPORT_ERROR
+    if status_code >= 400:
+        return FETCH_HTTP_ERROR
+    return FETCH_OK
+
+
+def _is_challenge_response(status_code: int, text: str, headers: dict[str, str] | None = None) -> bool:
+    """Return True when status/body/headers indicate bot protection."""
+    return classify_fetch(status_code, text, headers) == FETCH_BOT_CHALLENGE
+
+
+def _needs_escalation(result: FetchResult) -> bool:
+    """True when the fetch ladder should try the next transport."""
+    kind = result.fetch_class or classify_fetch(
+        result.status_code, result.text, result.headers, blocked=result.blocked
+    )
+    return kind in {FETCH_BOT_CHALLENGE, FETCH_TRANSPORT_ERROR} or (
+        result.status_code in _BOT_SOFT_BLOCK_STATUSES
+    )
+
+
+def _is_bot_blocked_fetch(result: FetchResult) -> bool:
+    """True when the final fetch result is a bot/WAF challenge (not origin/HTTP errors)."""
+    kind = result.fetch_class or classify_fetch(
+        result.status_code, result.text, result.headers, blocked=result.blocked
+    )
+    return kind == FETCH_BOT_CHALLENGE or (result.blocked and kind != FETCH_ORIGIN_ERROR)
 
 
 def _origin_probe_status(
@@ -621,16 +780,19 @@ def _origin_probe_status(
 ) -> int:
     """Normalize an audited-origin probe status for reporting.
 
-    Bot challenges and soft-block denials (401/403/429) become STATUS_BOT_BLOCKED
-    only when there is actual evidence of bot protection (a CF/WAF challenge body
-    or headers, or the caller's own fetch-layer evidence via `blocked=True`) so
-    public-site audits do not treat Cloudflare/WAF blocks as real broken pages.
+    Bot challenges become STATUS_BOT_BLOCKED only when there is actual evidence
+    of bot protection (a CF/WAF challenge body or headers, or the caller's own
+    fetch-layer evidence via `blocked=True`) so public-site audits do not treat
+    Cloudflare/WAF blocks as real broken pages.
     A soft-block status with no such evidence is a real page error (e.g. a
     genuinely auth-gated or rate-limited page) and passes through unchanged.
-    Real 404/410 and non-CF 5xx always pass through.
+    Real 404/410, CF 52x origin errors, and non-CF 5xx always pass through.
     """
-    if blocked or _is_challenge_response(status_code, text, headers):
+    kind = classify_fetch(status_code, text, headers, blocked=blocked)
+    if kind == FETCH_BOT_CHALLENGE:
         return STATUS_BOT_BLOCKED
+    if kind == FETCH_ORIGIN_ERROR:
+        return status_code or 0
     return status_code or 0
 
 
@@ -638,6 +800,16 @@ def _looks_like_sitemap(text: str) -> bool:
     """Return True when text appears to be sitemap XML."""
     sample = text.lstrip()[:2000].lower()
     return "<urlset" in sample or "<sitemapindex" in sample
+
+
+def _same_origin_sitemap_fallback(declared: str, origin: str) -> str:
+    """Map an off-host Sitemap: URL onto the audited origin path (no site hardcoding)."""
+    if not declared or not origin:
+        return ""
+    declared_path = urlparse(declared).path or "/sitemap.xml"
+    if not declared_path.startswith("/"):
+        declared_path = "/" + declared_path
+    return urljoin(origin.rstrip("/") + "/", declared_path.lstrip("/"))
 
 
 class Fetcher:
@@ -649,6 +821,7 @@ class Fetcher:
         self._settings = settings  # Crawl tunables
         self._firecrawl = firecrawl  # Firecrawl render fallback
         self._audited_host = ""  # Registrable host for the audit target
+        self._site_family = ""  # eTLD+1 family (staging/www/prod share escalation)
         self._pw = None  # Playwright driver (lazy)
         self._browser = None  # Chromium browser (lazy)
         self._context = None  # Browser context with clearance cookies
@@ -656,13 +829,18 @@ class Fetcher:
         self._pw_ready = False  # True after session bootstrap finished
         self._pw_cleared = False  # True when CF challenge was cleared once
         self._pw_skip = False  # True when Playwright cannot beat bot protection
+        self._curl = None  # Shared curl_cffi session (Chrome TLS + cookie jar)
+        self._clearance_cookies: list[dict] = []  # cf_clearance etc. from Playwright
 
     async def fetch(self, url: str) -> PageContext:
         """Fetch everything and return a populated PageContext."""
         normalised = normalise_url(url)
         ctx = PageContext(url=normalised)
-        self._audited_host = registrable_host(urlparse(normalised).netloc)
+        host = urlparse(normalised).netloc
+        self._audited_host = registrable_host(host)
+        self._site_family = site_family(host)
         try:
+            await self._ensure_curl_session()
             await self._fetch_main(ctx)
             # robots before sitemap so Sitemap: directive is available
             await self._fetch_robots(ctx)
@@ -673,7 +851,7 @@ class Fetcher:
                 return_exceptions=True,
             )
             ctx.html = ctx.rendered_html or ctx.raw_html
-            if _is_challenge_body(ctx.html):
+            if classify_fetch(ctx.status_code, ctx.html, ctx.headers) == FETCH_BOT_CHALLENGE:
                 ctx.errors.append("page HTML still looks like a bot-protection challenge")
             parse_into_context(ctx)
             await self._internal_crawl(ctx)
@@ -681,6 +859,7 @@ class Fetcher:
             return ctx
         finally:
             await self._close_playwright()
+            await self._close_curl_session()
 
     def _is_audited_url(self, url: str) -> bool:
         """True when URL belongs to the audited registrable host (or host unset)."""
@@ -689,6 +868,112 @@ class Fetcher:
         host = registrable_host(urlparse(url).netloc)
         return not host or host == self._audited_host
 
+    def _is_site_family_url(self, url: str) -> bool:
+        """True when URL is in the audited site family (eTLD+1), for CF escalation."""
+        if not self._site_family:
+            return True
+        host = urlparse(url).netloc
+        if not host:
+            return True
+        return site_family(host) == self._site_family
+
+    def _browser_headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        """Browser-like headers used across the Cloudflare access ladder."""
+        headers = {
+            "User-Agent": _BROWSER_UA,
+            "Accept": _BROWSER_ACCEPT,
+            "Accept-Language": "en-US,en;q=0.9",
+            "Upgrade-Insecure-Requests": "1",
+            "X-SEO-GEO-Auditor": "1.0",
+        }
+        if extra:
+            headers.update(extra)
+        headers["User-Agent"] = _BROWSER_UA
+        return headers
+
+    def _origin_home(self, url: str) -> str:
+        """Homepage URL for the host — CF JS challenges clear more reliably here."""
+        parsed = urlparse(url)
+        if not parsed.scheme or not parsed.netloc:
+            return url
+        return f"{parsed.scheme}://{parsed.netloc}/"
+
+    async def _ensure_curl_session(self) -> bool:
+        """Create a shared curl_cffi session with Chrome TLS impersonation."""
+        if self._curl is not None:
+            return True
+        if not self._settings.enable_curl_cffi:
+            return False
+        try:
+            from curl_cffi.requests import AsyncSession
+
+            self._curl = AsyncSession(
+                impersonate=self._settings.curl_cffi_impersonate or "chrome",
+                timeout=self._settings.crawl_timeout_seconds,
+                allow_redirects=True,
+                headers=self._browser_headers(),
+            )
+            return True
+        except Exception:
+            self._curl = None
+            return False
+
+    async def _close_curl_session(self) -> None:
+        """Close the shared curl_cffi session."""
+        curl = self._curl
+        self._curl = None
+        if curl is None:
+            return
+        try:
+            await curl.close()
+        except Exception:
+            pass
+
+    async def _apply_clearance_cookies(self, cookies: list[dict]) -> None:
+        """Reuse Playwright/CF clearance cookies on httpx + curl_cffi for later probes."""
+        if not cookies:
+            return
+        self._clearance_cookies = cookies
+        for cookie in cookies:
+            name = cookie.get("name")
+            value = cookie.get("value")
+            if not name:
+                continue
+            domain = (cookie.get("domain") or "").lstrip(".") or None
+            path = cookie.get("path") or "/"
+            try:
+                self._http.cookies.set(name, value, domain=domain, path=path)
+            except Exception:
+                try:
+                    self._http.cookies.set(name, value)
+                except Exception:
+                    pass
+        if self._curl is not None:
+            try:
+                for cookie in cookies:
+                    name = cookie.get("name")
+                    value = cookie.get("value")
+                    if not name:
+                        continue
+                    self._curl.cookies.set(
+                        name,
+                        value,
+                        domain=cookie.get("domain") or "",
+                        path=cookie.get("path") or "/",
+                    )
+            except Exception:
+                pass
+
+    async def _sync_playwright_cookies(self) -> None:
+        """Copy Playwright jar (incl. cf_clearance) into HTTP clients."""
+        if self._context is None:
+            return
+        try:
+            cookies = await self._context.cookies()
+        except Exception:
+            return
+        await self._apply_clearance_cookies(cookies)
+
     async def _get(
         self,
         url: str,
@@ -696,76 +981,164 @@ class Fetcher:
         allow_firecrawl: bool = True,
         headers: dict[str, str] | None = None,
     ) -> FetchResult:
-        """GET url via httpx, escalating to Playwright then Firecrawl on CF blocks."""
-        result = await self._httpx_get(url, headers=headers)
-        audited = self._is_audited_url(url)
-        # Soft-block statuses on the audited origin always escalate — CF often
-        # returns bare 403s that look like "real" errors without challenge HTML.
-        soft_block = audited and (
-            result.blocked or result.status_code in _BOT_SOFT_BLOCK_STATUSES or not result.status_code
-        )
-        if result.status_code and not result.blocked and not soft_block:
-            return result
+        """GET by obtaining Cloudflare access, then measuring the URL.
 
-        if not audited:
-            return result
+        Ladder for site-family URLs (goal: succeed, not ignore blocks):
+          1) curl_cffi Chrome TLS impersonation (passive CF allow)
+          2) httpx with browser UA + any clearance cookies
+          3) Playwright JS clearance → sync cf_clearance → retry HTTP
+          4) Playwright direct body
+          5) Firecrawl render (critical bodies)
 
+        Off-family URLs are not escalated. CF 52x origin errors pass through
+        (Cloudflare is up; the origin behind it is not).
+        """
+        if not self._is_site_family_url(url):
+            return await self._httpx_get(url, headers=headers)
+
+        browser_headers = self._browser_headers(headers)
+        result = FetchResult(blocked=True, via="httpx", fetch_class=FETCH_TRANSPORT_ERROR)
+
+        # Step 1: Chrome TLS impersonation — CF often allows this where plain httpx fails.
+        if self._settings.enable_curl_cffi:
+            await self._ensure_curl_session()
+            curl_result = await self._curl_get(url, headers=browser_headers)
+            if not _needs_escalation(curl_result):
+                return curl_result
+            if curl_result.status_code or curl_result.text:
+                result = curl_result
+
+        # Step 2: httpx (may already carry cf_clearance from a prior Playwright clear).
+        httpx_result = await self._httpx_get(url, headers=browser_headers)
+        if not _needs_escalation(httpx_result):
+            httpx_result.via = "httpx-browser" if httpx_result.via == "httpx" else httpx_result.via
+            return httpx_result
+        if httpx_result.status_code or httpx_result.text:
+            result = httpx_result
+
+        # Step 3: Clear JS challenge in Chromium, reuse cookies, retry HTTP.
         if self._settings.enable_playwright and not self._pw_skip:
+            cleared = await self._ensure_playwright_session(url)
+            if cleared and self._pw_cleared:
+                await self._sync_playwright_cookies()
+                if self._settings.enable_curl_cffi:
+                    retry = await self._curl_get(url, headers=browser_headers)
+                    if not _needs_escalation(retry):
+                        retry.via = "curl_cffi+clearance"
+                        return retry
+                    if retry.status_code or retry.text:
+                        result = retry
+                retry = await self._httpx_get(url, headers=browser_headers)
+                if not _needs_escalation(retry):
+                    retry.via = "httpx+clearance"
+                    return retry
+                if retry.status_code or retry.text:
+                    result = retry
+
             pw = await self._playwright_get(url, allow_navigate=True)
-            if pw.status_code and not pw.blocked and pw.status_code not in _BOT_SOFT_BLOCK_STATUSES:
-                return pw
-            if pw.text and not pw.blocked and not _is_challenge_body(pw.text):
+            if not _needs_escalation(pw) and (pw.status_code or pw.text):
+                await self._sync_playwright_cookies()
                 return pw
             if pw.status_code or pw.text:
                 result = pw
 
+        # Step 4: Firecrawl as last resort for measurable body content.
         if allow_firecrawl and self._firecrawl.enabled:
             fc = await self._firecrawl_get(url)
-            if fc.text and not fc.blocked:
+            if not _needs_escalation(fc) and fc.text:
                 return fc
 
-        result.blocked = True
+        if _needs_escalation(result) or _is_bot_blocked_fetch(result):
+            result.blocked = True
+            result.fetch_class = FETCH_BOT_CHALLENGE
         return result
 
+    async def _curl_get(self, url: str, headers: dict[str, str] | None = None) -> FetchResult:
+        """GET via curl_cffi with Chrome TLS/JA3 impersonation."""
+        if not await self._ensure_curl_session() or self._curl is None:
+            return FetchResult(blocked=True, via="curl_cffi", fetch_class=FETCH_TRANSPORT_ERROR)
+        try:
+            response = await self._curl.get(url, headers=headers or self._browser_headers())
+            text = response.text or ""
+            hdrs = {str(k).lower(): str(v) for k, v in dict(response.headers).items()}
+            kind = classify_fetch(response.status_code, text, hdrs)
+            # Do not feed CF challenge/origin-error HTML into SEO parsers as page content.
+            usable = kind == FETCH_OK or kind == FETCH_HTTP_ERROR
+            final = str(getattr(response, "url", "") or url)
+            raw_ver = getattr(response, "http_version", None)
+            if raw_ver in (1, "1", "1.1", "HTTP/1.1"):
+                http_version = "HTTP/1.1"
+            elif raw_ver in (2, "2", "2.0", "h2", "HTTP/2"):
+                http_version = "HTTP/2"
+            elif raw_ver in (3, "3", "h3", "HTTP/3"):
+                http_version = "HTTP/3"
+            else:
+                http_version = str(raw_ver or "")
+            return FetchResult(
+                status_code=int(response.status_code or 0),
+                text=text if usable else "",
+                headers=hdrs,
+                final_url=final,
+                http_version=http_version,
+                content=text.encode("utf-8", errors="ignore") if usable else b"",
+                history=[(final, int(response.status_code or 0))],
+                blocked=kind == FETCH_BOT_CHALLENGE,
+                via="curl_cffi",
+                fetch_class=kind,
+            )
+        except Exception:
+            return FetchResult(blocked=True, via="curl_cffi", fetch_class=FETCH_TRANSPORT_ERROR)
+
     async def _httpx_get(self, url: str, headers: dict[str, str] | None = None) -> FetchResult:
-        """Plain httpx GET; marks blocked when Cloudflare challenges the client."""
+        """Plain httpx GET; classifies Cloudflare challenges vs origin errors."""
         try:
             response = await self._http.get(url, headers=headers or {})
             text = response.text
             hdrs = {k.lower(): v for k, v in response.headers.items()}
-            blocked = _is_challenge_response(response.status_code, text, hdrs)
+            kind = classify_fetch(response.status_code, text, hdrs)
+            usable = kind == FETCH_OK or kind == FETCH_HTTP_ERROR
             history = [(str(hop.url), hop.status_code) for hop in response.history]
             history.append((str(response.url), response.status_code))
             return FetchResult(
                 status_code=response.status_code,
-                text="" if blocked else text,
+                text=text if usable else "",
                 headers=hdrs,
                 final_url=str(response.url),
                 http_version=response.http_version,
-                content=b"" if blocked else response.content,
+                content=response.content if usable else b"",
                 history=history,
-                blocked=blocked,
+                blocked=kind == FETCH_BOT_CHALLENGE,
                 via="httpx",
+                fetch_class=kind,
             )
         except Exception:
-            # Treat transport failure as escalate-worthy for audited hosts.
-            return FetchResult(status_code=0, blocked=True, via="httpx")
+            # Treat transport failure as escalate-worthy for site-family hosts.
+            return FetchResult(
+                status_code=0,
+                blocked=True,
+                via="httpx",
+                fetch_class=FETCH_TRANSPORT_ERROR,
+            )
 
     async def _firecrawl_get(self, url: str) -> FetchResult:
         """Fetch body via Firecrawl scrape (rawHtml preferred)."""
         text = await self._firecrawl.fetch_body(url)
-        if not text or _is_challenge_body(text):
-            return FetchResult(blocked=True, via="firecrawl")
+        if not text:
+            return FetchResult(blocked=True, via="firecrawl", fetch_class=FETCH_TRANSPORT_ERROR)
+        kind = classify_fetch(200, text, {})
+        if kind == FETCH_BOT_CHALLENGE:
+            return FetchResult(blocked=True, via="firecrawl", fetch_class=kind)
         return FetchResult(
             status_code=200,
             text=text,
             final_url=url,
             content=text.encode("utf-8", errors="ignore"),
             via="firecrawl",
+            fetch_class=kind,
         )
 
     async def _ensure_playwright_session(self, seed_url: str) -> bool:
-        """Launch a shared Chromium context and attempt to clear CF challenge once."""
+        """Launch Chromium, clear CF JS challenge on the origin home, sync cookies."""
         if self._pw_skip:
             return False
         if self._pw_ready and self._context is not None:
@@ -780,32 +1153,48 @@ class Fetcher:
             try:
                 from playwright.async_api import async_playwright
 
+                clearance_url = self._origin_home(seed_url)
                 self._pw = await async_playwright().start()
-                self._browser = await self._pw.chromium.launch(headless=True)
+                self._browser = await self._pw.chromium.launch(
+                    headless=True,
+                    args=[
+                        "--disable-blink-features=AutomationControlled",
+                        "--disable-dev-shm-usage",
+                        "--no-sandbox",
+                    ],
+                )
                 self._context = await self._browser.new_context(
                     user_agent=_BROWSER_UA,
-                    viewport={"width": 1280, "height": 720},
+                    viewport={"width": 1365, "height": 900},
+                    locale="en-US",
                     ignore_https_errors=True,
+                    extra_http_headers={
+                        "Accept-Language": "en-US,en;q=0.9",
+                        "X-SEO-GEO-Auditor": "1.0",
+                    },
+                )
+                await self._context.add_init_script(
+                    "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
                 )
                 page = await self._context.new_page()
                 try:
-                    await page.goto(seed_url, wait_until="domcontentloaded", timeout=20000)
+                    await page.goto(clearance_url, wait_until="domcontentloaded", timeout=45000)
                     cleared = False
-                    for _ in range(8):
+                    # CF managed challenges often resolve within a few seconds in a real browser.
+                    for _ in range(20):
                         content = await page.content()
-                        if not _is_challenge_body(content):
+                        if classify_fetch(200, content, {}) != FETCH_BOT_CHALLENGE:
                             cleared = True
                             break
-                        await page.wait_for_timeout(750)
+                        await page.wait_for_timeout(1000)
                     self._pw_cleared = cleared
-                    if not cleared:
-                        # Headless Chromium could not pass the challenge; prefer Firecrawl.
-                        self._pw_skip = True
+                    if cleared:
+                        await self._apply_clearance_cookies(await self._context.cookies())
+                    else:
+                        # Keep context for one navigated fetch attempt; mark skip only after that fails.
+                        self._pw_cleared = False
                 finally:
                     await page.close()
-                if self._pw_skip:
-                    await self._close_playwright()
-                    return False
                 self._pw_ready = self._context is not None
                 return self._pw_ready
             except Exception:
@@ -829,13 +1218,14 @@ class Fetcher:
     async def _playwright_request(self, url: str) -> FetchResult:
         """Lightweight GET via Playwright request API (no page navigation)."""
         if self._pw_skip or not await self._ensure_playwright_session(url):
-            return FetchResult(blocked=True, via="playwright")
+            return FetchResult(blocked=True, via="playwright", fetch_class=FETCH_BOT_CHALLENGE)
         assert self._context is not None
         try:
             resp = await self._context.request.get(url, timeout=15000)
             text = await resp.text()
             hdrs = {k.lower(): v for k, v in resp.headers.items()}
-            blocked = _is_challenge_response(resp.status, text, hdrs)
+            kind = classify_fetch(resp.status, text, hdrs)
+            blocked = kind == FETCH_BOT_CHALLENGE
             return FetchResult(
                 status_code=resp.status,
                 text="" if blocked else text,
@@ -844,21 +1234,22 @@ class Fetcher:
                 content=b"" if blocked else text.encode("utf-8", errors="ignore"),
                 blocked=blocked,
                 via="playwright",
+                fetch_class=kind,
             )
         except Exception:
-            return FetchResult(blocked=True, via="playwright")
+            return FetchResult(blocked=True, via="playwright", fetch_class=FETCH_TRANSPORT_ERROR)
 
     async def _playwright_get(self, url: str, *, allow_navigate: bool = True) -> FetchResult:
         """GET via shared Playwright context (request API, optional single navigation)."""
         result = await self._playwright_request(url)
-        if not result.blocked and result.status_code:
+        if not _needs_escalation(result) and result.status_code:
             return result
         if not allow_navigate or self._pw_skip or self._context is None:
             return result
 
         async with self._pw_lock:
             if self._pw_skip or self._context is None:
-                return FetchResult(blocked=True, via="playwright")
+                return FetchResult(blocked=True, via="playwright", fetch_class=FETCH_BOT_CHALLENGE)
             page = await self._context.new_page()
             try:
                 resp = await page.goto(url, wait_until="domcontentloaded", timeout=20000)
@@ -873,13 +1264,14 @@ class Fetcher:
                     text = await page.content()
 
                 for _ in range(6):
-                    if not _is_challenge_response(status or 403, text, {}):
+                    if classify_fetch(status or 403, text, {}) != FETCH_BOT_CHALLENGE:
                         break
                     await page.wait_for_timeout(750)
                     text = await page.content()
                     status = 200
 
-                if _is_challenge_response(status or 403, text, {}):
+                kind = classify_fetch(status or 403, text, {})
+                if kind == FETCH_BOT_CHALLENGE:
                     self._pw_skip = True
                     return FetchResult(
                         status_code=status or 403,
@@ -887,17 +1279,20 @@ class Fetcher:
                         final_url=page.url,
                         blocked=True,
                         via="playwright",
+                        fetch_class=kind,
                     )
                 self._pw_cleared = True
+                await self._apply_clearance_cookies(await self._context.cookies())
                 return FetchResult(
                     status_code=status or 200,
                     text=text,
                     final_url=page.url,
                     content=text.encode("utf-8", errors="ignore"),
                     via="playwright",
+                    fetch_class=kind,
                 )
             except Exception:
-                return FetchResult(blocked=True, via="playwright")
+                return FetchResult(blocked=True, via="playwright", fetch_class=FETCH_TRANSPORT_ERROR)
             finally:
                 await page.close()
 
@@ -916,12 +1311,14 @@ class Fetcher:
             ctx.headers = result.headers
             ctx.tls_ok = ctx.final_url.startswith("https://")
             ctx.redirect_chain = list(result.history) or [(ctx.final_url, ctx.status_code)]
-            if result.blocked:
+            if _is_bot_blocked_fetch(result):
                 ctx.errors.append(f"main fetch blocked by bot protection (via={result.via})")
-            elif result.via != "httpx":
+            elif result.via not in ("httpx",):
                 ctx.errors.append(f"main fetch used bypass via={result.via}")
-            # Keep audited host in sync after redirects
-            self._audited_host = registrable_host(urlparse(ctx.final_url).netloc) or self._audited_host
+            # Keep audited host / site family in sync after redirects
+            final_host = urlparse(ctx.final_url).netloc
+            self._audited_host = registrable_host(final_host) or self._audited_host
+            self._site_family = site_family(final_host) or self._site_family
         except Exception as exc:
             ctx.errors.append(f"main fetch failed: {exc}")
             ctx.final_url = ctx.url
@@ -987,10 +1384,17 @@ class Fetcher:
         robots_url = urljoin(ctx.origin + "/", "robots.txt")
         try:
             result = await self._get(robots_url, allow_firecrawl=True)
-            if result.blocked or _is_challenge_body(result.text):
+            if _is_bot_blocked_fetch(result):
                 ctx.robots_exists = False
                 ctx.robots_txt = ""
                 ctx.errors.append(f"robots.txt blocked by bot protection (via={result.via})")
+                return
+            if (result.fetch_class or "") == FETCH_ORIGIN_ERROR:
+                ctx.robots_exists = False
+                ctx.robots_txt = ""
+                ctx.errors.append(
+                    f"robots.txt origin error status={result.status_code} via={result.via}"
+                )
                 return
             ctx.robots_exists = result.status_code == 200 and bool(result.text.strip())
             ctx.robots_txt = result.text if ctx.robots_exists else ""
@@ -1009,24 +1413,87 @@ class Fetcher:
         ctx.llms_full_txt_exists = llms_full_status == 200
 
     async def _fetch_sitemap(self, ctx: PageContext) -> None:
-        """Locate and validate the sitemap (from robots.txt or the default path)."""
-        info = SitemapInfo()
-        sitemap_url = self._sitemap_url_from_robots(ctx) or urljoin(ctx.origin + "/", "sitemap.xml")
-        info.url = sitemap_url
-        try:
-            result = await self._get(sitemap_url, allow_firecrawl=True)
-            if result.blocked or _is_challenge_body(result.text):
-                info.blocked = True
-                info.block_detail = f"bot_protection status={result.status_code or 403} via={result.via}"
-                ctx.errors.append(f"sitemap blocked: {info.block_detail}")
-            elif result.status_code == 200 and result.text.strip():
+        """Locate sitemap, follow indexes, and collect origin-rewritten page URLs.
+
+        Strategy (generic, no site hardcoding):
+          1. Robots `Sitemap:` on the audited origin (or same-origin path mirror)
+          2. `{origin}/sitemap.xml` and common aliases
+          3. Off-host robots Sitemap: in the same site family (fallback)
+          4. Expand `<sitemapindex>` children into page `<loc>` lists
+          5. Rewrite same-family locs onto the audited origin for full-page audits
+        """
+        default_url = urljoin(ctx.origin + "/", "sitemap.xml")
+        declared = self._sitemap_url_from_robots(ctx)
+        same_origin_declared = ""
+        if declared:
+            if self._is_audited_url(declared):
+                same_origin_declared = declared
+            else:
+                same_origin_declared = _same_origin_sitemap_fallback(declared, ctx.origin)
+
+        candidates: list[str] = []
+        for url in (
+            same_origin_declared,
+            default_url,
+            urljoin(ctx.origin + "/", "sitemap_index.xml"),
+            urljoin(ctx.origin + "/", "wp-sitemap.xml"),
+            declared,
+        ):
+            if url and url not in candidates:
+                candidates.append(url)
+
+        last_blocked_detail = ""
+        saw_bot_block = False
+        last_failure = ""
+        chosen_url = candidates[0] if candidates else default_url
+
+        for sitemap_url in candidates:
+            chosen_url = sitemap_url
+            try:
+                result = await self._get(sitemap_url, allow_firecrawl=True)
+            except Exception as exc:
+                last_failure = f"error={type(exc).__name__} url={sitemap_url}"
+                continue
+
+            kind = result.fetch_class or classify_fetch(
+                result.status_code, result.text, result.headers, blocked=result.blocked
+            )
+            if kind == FETCH_ORIGIN_ERROR:
+                last_failure = f"status={result.status_code} via={result.via} url={sitemap_url}"
+                ctx.errors.append(f"sitemap origin error: {last_failure}")
+                continue
+
+            if _is_bot_blocked_fetch(result):
+                saw_bot_block = True
+                last_blocked_detail = (
+                    f"bot_protection status={result.status_code or 403} via={result.via}"
+                )
+                ctx.errors.append(f"sitemap blocked: {last_blocked_detail} url={sitemap_url}")
+                continue
+
+            if result.status_code == 200 and result.text.strip():
+                info = SitemapInfo(url=sitemap_url)
                 if _looks_like_sitemap(result.text) or not _is_challenge_body(result.text):
                     info.exists = True
                     self._parse_sitemap_xml(result.text, info)
                     if info.url_count == 0 and not _looks_like_sitemap(result.text):
                         info.exists = False
-        except Exception:
-            pass
+                        last_failure = f"not_xml status=200 via={result.via} url={sitemap_url}"
+                        continue
+                    await self._expand_sitemap_pages(ctx, info)
+                    ctx.sitemap = info
+                    return
+
+            if result.status_code:
+                last_failure = f"status={result.status_code} via={result.via} url={sitemap_url}"
+                ctx.errors.append(f"sitemap fetch failed: {last_failure}")
+
+        info = SitemapInfo(url=chosen_url)
+        if saw_bot_block:
+            info.blocked = True
+            info.block_detail = last_blocked_detail or last_failure or "bot_protection"
+        elif last_failure:
+            info.block_detail = last_failure
         ctx.sitemap = info
 
     def _sitemap_url_from_robots(self, ctx: PageContext) -> str:
@@ -1035,6 +1502,18 @@ class Fetcher:
             if line.lower().startswith("sitemap:"):  # Sitemap directive
                 return line.split(":", 1)[1].strip()  # Return the URL after the colon
         return ""  # No directive found
+
+    def _rewrite_loc_to_origin(self, loc: str, origin: str) -> str:
+        """Map a same-family sitemap loc onto the audited origin (staging vs prod)."""
+        if not loc or not origin:
+            return loc
+        if not self._is_site_family_url(loc):
+            return loc
+        parsed = urlparse(loc)
+        origin_parsed = urlparse(origin)
+        path = parsed.path or "/"
+        query = f"?{parsed.query}" if parsed.query else ""
+        return f"{origin_parsed.scheme}://{origin_parsed.netloc}{path}{query}"
 
     def _parse_sitemap_xml(self, xml_text: str, info: SitemapInfo) -> None:
         """Populate counts and index detection from sitemap XML text."""
@@ -1050,18 +1529,102 @@ class Fetcher:
             if local == "loc" and loc.text:  # A <loc> URL entry
                 loc_url = loc.text.strip()
                 info.url_count += 1  # Count the URL
-                if len(info.locs) < 200:  # Cap stored locs for memory
-                    info.locs.append(loc_url)
                 if info.is_index:  # Sub-sitemap URLs inside an index
                     info.sub_sitemaps.append(loc_url)  # Record the child sitemap
+                elif len(info.locs) < 5000:  # Page URLs (raised cap for full-site coverage)
+                    info.locs.append(loc_url)
             elif local == "lastmod" and loc.text:  # A <lastmod> entry
                 info.lastmod_count += 1  # Count populated lastmod values
 
+    async def _expand_sitemap_pages(self, ctx: PageContext, info: SitemapInfo) -> None:
+        """Follow sitemap indexes and build origin-rewritten page URL list."""
+        max_pages = max(1, int(self._settings.sitemap_audit_max_pages))
+        page_locs: list[str] = []
+        if info.is_index and info.sub_sitemaps:
+            seen_sitemaps: set[str] = set()
+            queue = list(dict.fromkeys(info.sub_sitemaps))
+            while queue and len(page_locs) < max_pages:
+                child_url = queue.pop(0)
+                if child_url in seen_sitemaps:
+                    continue
+                seen_sitemaps.add(child_url)
+                # Prefer same-origin child when robots listed production hosts.
+                fetch_url = self._rewrite_loc_to_origin(child_url, ctx.origin)
+                try:
+                    result = await self._get(fetch_url, allow_firecrawl=True)
+                except Exception:
+                    continue
+                if _is_bot_blocked_fetch(result) or not result.text:
+                    continue
+                if not _looks_like_sitemap(result.text):
+                    continue
+                child = SitemapInfo(url=fetch_url)
+                self._parse_sitemap_xml(result.text, child)
+                if child.is_index:
+                    for nested in child.sub_sitemaps:
+                        if nested not in seen_sitemaps:
+                            queue.append(nested)
+                    continue
+                for loc in child.locs:
+                    if len(page_locs) >= max_pages:
+                        break
+                    page_locs.append(loc)
+            info.locs = page_locs
+            info.url_count = len(page_locs)
+        elif not info.is_index:
+            page_locs = list(info.locs)
+
+        rewritten: list[str] = []
+        seen_pages: set[str] = set()
+        for loc in page_locs:
+            audit_url = normalize_crawl_url(self._rewrite_loc_to_origin(loc, ctx.origin))
+            if not audit_url or audit_url in seen_pages:
+                continue
+            if not self._is_site_family_url(audit_url):
+                continue
+            # Skip non-page sitemap artifacts (images/video sitemaps still yield http URLs).
+            path = urlparse(audit_url).path.lower()
+            if path.endswith((".xml", ".xsl", ".css", ".js", ".jpg", ".jpeg", ".png", ".gif", ".webp")):
+                continue
+            seen_pages.add(audit_url)
+            rewritten.append(audit_url)
+            if len(rewritten) >= max_pages:
+                break
+        info.page_urls = rewritten
+        if rewritten:
+            info.locs = rewritten
+
+    async def fetch_page_only(self, url: str, *, seed: PageContext | None = None) -> PageContext:
+        """Fetch + parse one page for sitemap coverage audits (no site-wide re-crawl).
+
+        Reuses robots/sitemap from `seed` when provided so child pages inherit site
+        discovery context without re-fetching robots/sitemap for every URL.
+        """
+        normalised = normalise_url(url)
+        ctx = PageContext(url=normalised)
+        host = urlparse(normalised).netloc
+        self._audited_host = registrable_host(host) or self._audited_host
+        self._site_family = site_family(host) or self._site_family
+        await self._fetch_main(ctx)
+        # Prefer raw HTML; render only when the body is empty/challenged.
+        if not ctx.raw_html or len(ctx.raw_html) < 400 or _is_challenge_body(ctx.raw_html):
+            await self._render(ctx)
+        ctx.html = ctx.rendered_html or ctx.raw_html
+        if seed is not None:
+            ctx.robots_exists = seed.robots_exists
+            ctx.robots_txt = seed.robots_txt
+            ctx.sitemap = seed.sitemap
+            ctx.llms_txt_exists = seed.llms_txt_exists
+            ctx.llms_full_txt_exists = seed.llms_full_txt_exists
+        parse_into_context(ctx)
+        return ctx
+
     async def _internal_crawl(self, ctx: PageContext) -> None:
-        """Breadth-first crawl (depth<=3) over internal links.
+        """Breadth-first crawl (depth<=3) over internal links + sitemap seeds.
 
         Fetches each visited page, records click-depth, outgoing links, titles,
         and aggregates incoming internal link counts for the site audit PDF.
+        Sitemap `page_urls` are seeded so coverage is not limited to nav links.
         """
         max_pages = self._settings.crawl_max_internal_pages
         home = normalize_crawl_url(ctx.final_url or ctx.url)
@@ -1075,6 +1638,15 @@ class Fetcher:
         home_outlinks = list(
             dict.fromkeys(normalize_crawl_url(link.url) for link in ctx.internal_links)
         )
+        # Seed sitemap pages so blog/orphan URLs are crawled even if not in nav HTML.
+        sitemap_seeds = [
+            normalize_crawl_url(u)
+            for u in (ctx.sitemap.page_urls or ctx.sitemap.locs)
+            if u and registrable_host(urlparse(u).netloc) == page_host
+        ]
+        for seed in sitemap_seeds:
+            if seed != home and seed not in home_outlinks:
+                home_outlinks.append(seed)
         ctx.crawled_outlinks[home] = home_outlinks
 
         sample = home_outlinks[:max_pages]
@@ -1139,13 +1711,13 @@ class Fetcher:
         ctx.internal_inlink_counts = inlinks
 
     async def _fetch_crawl_snippet(self, url: str) -> tuple[int, str]:
-        """Fetch HTML for shallow-crawl link/title parsing (with CF bypass on origin).
+        """Fetch HTML for shallow-crawl link/title parsing (with CF bypass on site family).
 
         Firecrawl is not used here — it would spray paid scrapes across the BFS.
         Critical resources (main/robots/sitemap) already escalate to Firecrawl in `_get`.
         """
         try:
-            if self._is_audited_url(url):
+            if self._is_site_family_url(url):
                 result = await self._get(url, allow_firecrawl=False)
                 status = _origin_probe_status(
                     result.status_code,
@@ -1163,18 +1735,24 @@ class Fetcher:
         except Exception:
             return 0, ""
 
-    async def _httpx_status_with_headers(self, url: str) -> tuple[int, dict[str, str], str]:
+    async def _httpx_status_with_headers(
+        self, url: str, headers: dict[str, str] | None = None
+    ) -> tuple[int, dict[str, str], str]:
         """HEAD/GET via httpx; returns status, headers, and a short body sample."""
         try:
-            response = await self._http.head(url)
+            response = await self._http.head(url, headers=headers or {})
             text = ""
-            if response.status_code >= 400 or _is_challenge_response(
-                response.status_code, "", {k.lower(): v for k, v in response.headers.items()}
-            ):
-                response = await self._http.get(url, headers={"Range": "bytes=0-2048"})
+            hdrs = {k.lower(): v for k, v in response.headers.items()}
+            if response.status_code >= 400 or classify_fetch(response.status_code, "", hdrs) in {
+                FETCH_BOT_CHALLENGE,
+                FETCH_TRANSPORT_ERROR,
+            }:
+                response = await self._http.get(
+                    url, headers={**(headers or {}), "Range": "bytes=0-2048"}
+                )
                 text = response.text
-            headers = {k.lower(): v for k, v in response.headers.items()}
-            return response.status_code, headers, text
+                hdrs = {k.lower(): v for k, v in response.headers.items()}
+            return response.status_code, hdrs, text
         except Exception:
             return 0, {}, ""
 
@@ -1184,26 +1762,54 @@ class Fetcher:
         return status
 
     async def _status_with_headers(self, url: str) -> tuple[int, dict[str, str]]:
-        """Return status code and lower-cased headers for a URL (CF bypass on origin).
+        """Return status for a URL using the same Cloudflare access ladder as `_get`.
 
-        When the audited origin is behind a bot challenge we cannot clear, return
-        STATUS_BOT_BLOCKED instead of a raw 403/503 so reports do not treat
-        Cloudflare blocks as real broken pages.
+        Goal is a real measurable status. Only if every access path fails do we
+        return STATUS_BOT_BLOCKED (so WAF challenges are not mis-scored as site 4xx).
+        CF 52x origin errors pass through as real infrastructure failures.
         """
-        status, headers, text = await self._httpx_status_with_headers(url)
-        if not self._is_audited_url(url):
+        if not self._is_site_family_url(url):
+            status, headers, _text = await self._httpx_status_with_headers(url)
             return status, headers
 
-        # Real page errors (404/410/5xx that are not soft-blocks) pass through.
-        if (
-            status
-            and status not in _BOT_SOFT_BLOCK_STATUSES
-            and not _is_challenge_response(status, text, headers)
-        ):
+        browser_headers = self._browser_headers()
+
+        # Prefer curl_cffi (Chrome TLS) — often enough for CF to allow the probe.
+        if self._settings.enable_curl_cffi:
+            curl_result = await self._curl_get(url, headers=browser_headers)
+            kind = curl_result.fetch_class or classify_fetch(
+                curl_result.status_code, curl_result.text, curl_result.headers, blocked=curl_result.blocked
+            )
+            if kind == FETCH_ORIGIN_ERROR:
+                return curl_result.status_code or 0, curl_result.headers
+            if kind not in {FETCH_BOT_CHALLENGE, FETCH_TRANSPORT_ERROR} and curl_result.status_code not in _BOT_SOFT_BLOCK_STATUSES:
+                return curl_result.status_code or 0, curl_result.headers
+
+        status, headers, text = await self._httpx_status_with_headers(url, headers=browser_headers)
+        kind = classify_fetch(status, text, headers)
+        if kind == FETCH_ORIGIN_ERROR:
+            return status, headers
+        if kind not in {FETCH_BOT_CHALLENGE, FETCH_TRANSPORT_ERROR} and status not in _BOT_SOFT_BLOCK_STATUSES:
             return status, headers
 
-        # Soft-block / challenge — escalate via Playwright request API.
+        # Obtain clearance, then re-probe with cookies.
         if self._settings.enable_playwright and not self._pw_skip:
+            if await self._ensure_playwright_session(url):
+                await self._sync_playwright_cookies()
+                if self._settings.enable_curl_cffi:
+                    retry = await self._curl_get(url, headers=browser_headers)
+                    rkind = retry.fetch_class or classify_fetch(
+                        retry.status_code, retry.text, retry.headers, blocked=retry.blocked
+                    )
+                    if rkind not in {FETCH_BOT_CHALLENGE, FETCH_TRANSPORT_ERROR} and retry.status_code not in _BOT_SOFT_BLOCK_STATUSES:
+                        return retry.status_code or 0, retry.headers
+                status2, headers2, text2 = await self._httpx_status_with_headers(url, headers=browser_headers)
+                kind2 = classify_fetch(status2, text2, headers2)
+                if kind2 not in {FETCH_BOT_CHALLENGE, FETCH_TRANSPORT_ERROR} and status2 not in _BOT_SOFT_BLOCK_STATUSES:
+                    return status2, headers2
+                if status2:
+                    status, headers, text, kind = status2, headers2, text2, kind2
+
             result = await self._playwright_request(url)
             normalized = _origin_probe_status(
                 result.status_code,
@@ -1217,7 +1823,7 @@ class Fetcher:
                 return normalized, result.headers or headers
 
         return (
-            _origin_probe_status(status, text, headers, blocked=True),
+            _origin_probe_status(status, text, headers, blocked=kind == FETCH_BOT_CHALLENGE),
             headers,
         )
 

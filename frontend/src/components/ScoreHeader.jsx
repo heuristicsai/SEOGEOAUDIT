@@ -22,7 +22,7 @@ export default function ScoreHeader({ report }) {
         <h2>{report.kind.toUpperCase()} Report</h2>
         <p>
           {report.manual_count} parameter(s) excluded from the score
-          (Manual / Not Measured).
+          (Manual / Not Measured / Not Applicable).
         </p>
       </div>
     </div>

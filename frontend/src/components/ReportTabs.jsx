@@ -32,10 +32,11 @@ export default function ReportTabs({ result }) {
   };
 
   async function downloadKind(kind) {
-    if (kind === "seo" || kind === "geo") {
+    if (kind === "seo" || kind === "geo" || kind === "seo-location" || kind === "geo-location") {
       await downloadReportPdf({
         ...basePayload,
-        report: kind === "seo" ? result.seo : result.geo,
+        report: kind === "geo" || kind === "geo-location" ? result.geo : result.seo,
+        location_effort_only: kind === "seo-location" || kind === "geo-location",
       });
       return;
     }
@@ -86,7 +87,64 @@ export default function ReportTabs({ result }) {
         </span>
         <span>{result.connected ? "Connected property (GA4/GSC)" : "Public crawl"}</span>
         <span>{result.duration_seconds}s</span>
+        {result.sitemap_coverage && (
+          <span>
+            Sitemap pages:{" "}
+            <strong>
+              {result.sitemap_coverage.audited}/{result.sitemap_coverage.total}
+            </strong>
+            {result.sitemap_coverage.failed
+              ? ` (${result.sitemap_coverage.failed} failed)`
+              : ""}
+          </span>
+        )}
       </div>
+
+      {Array.isArray(result.page_audits) && result.page_audits.length > 1 && (
+        <details className="page-coverage">
+          <summary>
+            Full sitemap page audits ({result.page_audits.length} URLs)
+          </summary>
+          <div className="page-coverage-table-wrap">
+            <table className="page-coverage-table">
+              <thead>
+                <tr>
+                  <th>URL</th>
+                  <th>Status</th>
+                  <th>SEO</th>
+                  <th>GEO</th>
+                  <th>Issues</th>
+                </tr>
+              </thead>
+              <tbody>
+                {result.page_audits.map((page) => (
+                  <tr key={page.url}>
+                    <td>
+                      <a href={page.url} target="_blank" rel="noreferrer">
+                        {page.url}
+                      </a>
+                      {page.title ? (
+                        <div className="page-coverage-title">{page.title}</div>
+                      ) : null}
+                      {page.error ? (
+                        <div className="page-coverage-error">{page.error}</div>
+                      ) : null}
+                    </td>
+                    <td>{page.status_code || "—"}</td>
+                    <td>{page.error ? "—" : page.seo_score}</td>
+                    <td>{page.error ? "—" : page.geo_score}</td>
+                    <td>
+                      {page.error
+                        ? "failed"
+                        : `${page.not_meeting || 0} not meeting / ${page.partial || 0} partial`}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      )}
 
       {/* PDF download actions — available once results are on screen */}
       <div className="download-bar">
@@ -122,6 +180,28 @@ export default function ReportTabs({ result }) {
           </button>
           {moreOpen && (
             <div className="download-more-menu" role="menu">
+              <button
+                type="button"
+                className="download-more-item"
+                role="menuitem"
+                disabled={downloading !== null}
+                onClick={() => handleDownload("seo-location")}
+              >
+                {downloading === "seo-location"
+                  ? "Generating…"
+                  : "SEO PDF (location & effort)"}
+              </button>
+              <button
+                type="button"
+                className="download-more-item"
+                role="menuitem"
+                disabled={downloading !== null}
+                onClick={() => handleDownload("geo-location")}
+              >
+                {downloading === "geo-location"
+                  ? "Generating…"
+                  : "GEO PDF (location & effort)"}
+              </button>
               {SUPPLEMENTARY_REPORTS.map((item) => (
                 <button
                   key={item.kind}

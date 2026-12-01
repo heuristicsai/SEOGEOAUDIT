@@ -11,6 +11,7 @@ from app.agents.base import (  # Agent framework + every shared helper
     scored,
     manual,
     not_measured,
+    not_applicable,
     first_party_empty,
     llm_scored,
     audit_numeric,
@@ -20,6 +21,13 @@ from app.agents.base import (  # Agent framework + every shared helper
     jsonld_types,
     type_present,
     block_mentions,
+    score_eeat_onpage,
+    keyword_signals_present,
+    lsi_topics_present,
+    page_body_sample,
+    is_local_service_hub,
+    page_brand_name,
+    brand_in_text,
 )
 from app.models import Confidence, DetectionMethod, Priority, ParameterResult  # Enums + result
 
@@ -64,8 +72,10 @@ class CrawlabilityAgent(BaseAgent):
                 f"blocked=True, {sm.block_detail or 'bot_protection'}"
             )
             sm_rec = (
-                "Sitemap URL could not be fetched due to bot protection (e.g. Cloudflare). "
-                "Allowlist the auditor or ensure sitemap XML is reachable without a JS challenge."
+                "Auditor could not obtain Cloudflare access to the sitemap after Chrome-TLS, "
+                "browser clearance, and render fallbacks. In Cloudflare: create a WAF/Configuration "
+                "rule skipping Bot Fight Mode / JS challenge when header X-SEO-GEO-Auditor is present "
+                "(or for /robots.txt and /sitemap*.xml), then re-audit."
             )
         else:
             sm_detail = f"exists={sm.exists}, urls={sm.url_count}, lastmod={sm.lastmod_count}"
@@ -147,36 +157,37 @@ class CrawlabilityAgent(BaseAgent):
             )
         )
 
-        # --- Pagination handling: rel=next/prev present where paginated ---
-        has_pagination = any(  # Look for rel=next/prev link relations in meta tags / links
+        # --- Pagination handling: only fail when a series exists without rel=next/prev ---
+        has_pagination = any(
             "next" in (l.rel or "").lower() or "prev" in (l.rel or "").lower() for l in page.links
         )
+        paginated_url = bool(re.search(r"[?&]page=\d+", page.final_url or page.url or "", re.I))
         results.append(
             scored(
-                "Pagination handling",  # Parameter name
-                "rel=next/prev or infinite-scroll pattern; no thin dupes",  # What to check
-                meeting=has_pagination,  # Meeting when pagination relations exist
-                partial=not has_pagination,  # Treat absence as partial (may be a single page)
-                method=DetectionMethod.CRAWL,  # Parsed from link rel attributes
-                detail=f"rel=next/prev present: {has_pagination}",  # Evidence
+                "Pagination handling",
+                "rel=next/prev or infinite-scroll pattern; no thin dupes",
+                meeting=has_pagination or not paginated_url,
+                partial=paginated_url and not has_pagination,
+                method=DetectionMethod.CRAWL,
+                detail=f"rel=next/prev present: {has_pagination}, paginated URL: {paginated_url}",
                 recommendation="Use rel=next/prev (or canonical) on paginated series to avoid thin dupes.",
                 priority=Priority.LOW,
-                confidence=Confidence.MEDIUM,  # Pagination presence is a medium-confidence signal
+                confidence=Confidence.MEDIUM,
             )
         )
 
         # --- Log file analysis (crawl frequency) - connected => measured, else manual ---
         results.append(await self._log_analysis(ctx))  # Delegate (GSC URL inspection when connected)
 
-        # --- XML sitemap index detection ---
+        # --- XML sitemap index: a flat sitemap is fine below ~1k URLs ---
         results.append(
             scored(
-                "XML sitemap index",  # Parameter name
-                "Sitemap index pointing to sub-sitemaps (news/image/video)",  # What to check
-                meeting=sm.is_index,  # Meeting when a <sitemapindex> was found
-                partial=sm.exists and not sm.is_index,  # A flat sitemap is acceptable for small sites
-                method=DetectionMethod.CRAWL,  # Parsed from sitemap XML
-                detail=f"is_index={sm.is_index}, sub_sitemaps={len(sm.sub_sitemaps)}",  # Evidence
+                "XML sitemap index",
+                "Sitemap index pointing to sub-sitemaps (news/image/video)",
+                meeting=sm.is_index or (sm.exists and sm.url_count < 1000),
+                partial=sm.exists and not sm.is_index and sm.url_count >= 1000,
+                method=DetectionMethod.CRAWL,
+                detail=f"is_index={sm.is_index}, urls={sm.url_count}, sub_sitemaps={len(sm.sub_sitemaps)}",
                 recommendation="For large sites, use a sitemap index referencing typed sub-sitemaps.",
                 priority=Priority.LOW,
             )
@@ -351,17 +362,27 @@ class OnPageAgent(BaseAgent):
         gem = ctx.clients.gemini  # Gemini client for LLM-judged rows
         results: list[ParameterResult] = []  # Accumulate rows
 
-        # --- Title tag: 50-60 chars, has a <title> ---
-        title_len = len(page.title)  # Character length of the title
+        # --- Title tag: 50-60 chars and includes the schema/OG brand when known ---
+        title_len = len(page.title)
+        length_ok = 50 <= title_len <= 60
+        brand = page_brand_name(page)
+        brand_ok = (not brand) or brand_in_text(brand, page.title or "")
         results.append(
             scored(
-                "Title tag",  # Parameter name
-                "50-60 chars, primary keyword near front, unique",  # What to check
-                meeting=50 <= title_len <= 60,  # Ideal length window
-                partial=bool(page.title) and not (50 <= title_len <= 60),  # Present but off-length
-                method=DetectionMethod.CRAWL,  # Parsed from <title>
-                detail=f"title length={title_len}: '{page.title[:80]}'",  # Evidence
-                recommendation="Rewrite the title to 50-60 chars with the primary keyword near the front.",
+                "Title tag",
+                "50-60 chars; includes Organization/OG brand name",
+                meeting=bool(page.title) and length_ok and brand_ok,
+                partial=bool(page.title) and not (length_ok and brand_ok),
+                method=DetectionMethod.CRAWL,
+                detail=(
+                    f"title length={title_len}: '{(page.title or '')[:80]}'; "
+                    f"brand='{brand or 'n/a'}', brand_in_title={brand_ok}"
+                ),
+                recommendation=(
+                    "Use 50-60 characters and include the Organization/OG brand name in the title."
+                    if not brand_ok and brand
+                    else "Rewrite the title to 50-60 chars with the primary keyword near the front."
+                ),
                 priority=Priority.HIGH,
             )
         )
@@ -396,19 +417,21 @@ class OnPageAgent(BaseAgent):
             )
         )
 
-        # --- Word count / content depth (heuristic + Gemini) ---
+        # --- Word count / content depth (crawl first; do not fail a 600+ word page) ---
         results.append(
             await llm_scored(
-                "Word count / content depth",  # Parameter name
-                "Matches competitive benchmark; no thin content",  # What to check
-                gemini=gem,  # Gemini judges depth
+                "Word count / content depth",
+                "Matches competitive benchmark; no thin content",
+                gemini=gem,
                 signal=f"Page title: {page.title}. Word count: {page.word_count}. "
-                f"First 1500 chars: {page.visible_text[:1500]}. "
-                "Is this content sufficiently deep and non-thin for its topic?",  # Judge prompt
-                fallback_meeting=page.word_count >= 600,  # Heuristic: 600+ words is non-thin
-                fallback_detail=f"word count={page.word_count}",  # Fallback evidence
+                f"Body: {page_body_sample(page)}. "
+                "Is this content sufficiently deep and non-thin for its topic?",
+                fallback_meeting=page.word_count >= 600,
+                fallback_detail=f"word count={page.word_count}",
                 recommendation="Expand thin content to comprehensively cover the topic (aim 800+ words).",
                 priority=Priority.MEDIUM,
+                crawl_meeting=page.word_count >= 600,
+                crawl_detail=f"word count={page.word_count} (not thin)",
             )
         )
 
@@ -446,20 +469,22 @@ class OnPageAgent(BaseAgent):
             )
         )
 
-        # --- Keyword usage (Gemini semantic check) ---
-        first_100 = " ".join(page.visible_text.split()[:100])  # First 100 words of the body
+        # --- Keyword usage (title/H1/intro overlap; Gemini only if missing) ---
+        kw_ok, kw_detail = keyword_signals_present(page)
         results.append(
             await llm_scored(
-                "Keyword usage",  # Parameter name
-                "Primary keyword in title/H1/first 100 words; related terms",  # What to check
-                gemini=gem,  # Gemini judges semantic keyword placement
+                "Keyword usage",
+                "Primary keyword in title/H1/first 100 words; related terms",
+                gemini=gem,
                 signal=f"Title: {page.title}. H1: {page.headings.get('h1', [])}. "
-                f"First 100 words: {first_100}. "
+                f"Intro: {page_body_sample(page, limit=800)}. "
                 "Is a clear primary keyword present in the title/H1/intro with related terms?",
-                fallback_meeting=bool(page.title and page.headings.get("h1")),  # Has title + H1
-                fallback_detail="Heuristic: title and H1 present.",  # Fallback evidence
+                fallback_meeting=kw_ok,
+                fallback_detail=kw_detail,
                 recommendation="Place the primary keyword in the title, H1 and first 100 words.",
                 priority=Priority.MEDIUM,
+                crawl_meeting=kw_ok,
+                crawl_detail=kw_detail,
             )
         )
 
@@ -478,67 +503,78 @@ class OnPageAgent(BaseAgent):
             )
         )
 
-        # --- Content freshness signals (visible dates) ---
-        has_dates = bool(_DATE_RE.search(page.visible_text[:4000]))  # Date near the top of content
-        results.append(
-            scored(
-                "Content freshness signals",  # Parameter name
-                "Visible publish + last-updated dates",  # What to check
-                meeting=has_dates,  # Meeting when a date is visible
-                method=DetectionMethod.CRAWL,  # Detected by regex over visible text
-                detail=f"visible date found: {has_dates}",  # Evidence
-                recommendation="Show visible publish and last-updated dates on content pages.",
-                priority=Priority.LOW,
+        # --- Content freshness: dates required on articles, not local-business hubs ---
+        has_dates = bool(_DATE_RE.search(page.visible_text[:4000]))
+        article_like = type_present(page, "Article") or type_present(page, "BlogPosting")
+        local_hub = is_local_service_hub(page)
+        if local_hub and not article_like and not has_dates:
+            results.append(
+                not_applicable(
+                    "Content freshness signals",
+                    "Visible publish + last-updated dates",
+                    DetectionMethod.CRAWL,
+                    "exempt: local service hub (not an article); dates are not required.",
+                )
             )
-        )
+        else:
+            results.append(
+                scored(
+                    "Content freshness signals",
+                    "Visible publish + last-updated dates",
+                    meeting=has_dates,
+                    method=DetectionMethod.CRAWL,
+                    detail=f"visible date found: {has_dates}, article={article_like}, local hub={local_hub}",
+                    recommendation="Show visible publish and last-updated dates on content pages.",
+                    priority=Priority.LOW,
+                )
+            )
 
         # --- Table of contents (in-page anchor links to section IDs) ---
         # A ToC is detected when several links target in-page fragments (same page + #anchor)
         base = (page.final_url or page.url).split("#")[0]  # Page URL without any fragment
         fragment_links = [l for l in page.links if "#" in l.url and l.url.split("#")[0] in ("", base)]
         has_toc = len(fragment_links) >= 3  # Three or more in-page anchors suggests a ToC
-        results.append(
-            scored(
-                "Table of contents",  # Parameter name
-                "Anchor-linked ToC on long-form pages",  # What to check
-                meeting=has_toc or page.word_count < 1200,  # Long pages need a ToC; short pages exempt
-                partial=not has_toc and page.word_count >= 1200,  # Long page lacking a ToC
-                method=DetectionMethod.CRAWL,  # From in-page anchor links
-                detail=f"toc anchors detected: {has_toc}, words={page.word_count}",  # Evidence
-                recommendation="Add an anchor-linked table of contents to long-form articles.",
-                priority=Priority.LOW,
+        if page.word_count < 1200 and not has_toc:
+            results.append(
+                not_applicable(
+                    "Table of contents",
+                    "Anchor-linked ToC on long-form pages",
+                    DetectionMethod.CRAWL,
+                    f"exempt: {page.word_count} words < 1200; a ToC is not required.",
+                )
             )
-        )
+        else:
+            results.append(
+                scored(
+                    "Table of contents",
+                    "Anchor-linked ToC on long-form pages",
+                    meeting=has_toc,
+                    method=DetectionMethod.CRAWL,
+                    detail=f"toc anchors detected: {has_toc}, words={page.word_count}",
+                    recommendation="Add an anchor-linked table of contents to long-form articles.",
+                    priority=Priority.LOW,
+                )
+            )
 
-        # --- E-E-A-T signals on-page (Gemini) ---
+        # --- E-E-A-T signals on-page (full-page crawl evidence; Gemini only if none) ---
+        results.append(await score_eeat_onpage(page, gem))
+
+        # --- Outbound link quality: real outbound counts; Gemini cannot zero them out ---
+        outbound = page.outbound_links
         results.append(
             await llm_scored(
-                "E-E-A-T signals on-page",  # Parameter name
-                "Author bio, credentials, About page, attribution",  # What to check
-                gemini=gem,  # Gemini judges E-E-A-T cues
-                signal=f"Page text (first 2000 chars): {page.visible_text[:2000]}. "
-                "Are author, credentials, About/attribution signals present (E-E-A-T)?",
-                fallback_meeting="author" in page.visible_text.lower(),  # Heuristic: mentions an author
-                fallback_detail="Heuristic: 'author' mention check.",  # Fallback evidence
-                recommendation="Add author bios, credentials and clear attribution to demonstrate E-E-A-T.",
-                priority=Priority.MEDIUM,
-            )
-        )
-
-        # --- Outbound link quality (Gemini relevance) ---
-        outbound = page.outbound_links  # External links
-        results.append(
-            await llm_scored(
-                "Outbound link quality",  # Parameter name
-                "Links to authoritative, topically relevant external sources",  # What to check
-                gemini=gem,  # Gemini judges relevance/authority
+                "Outbound link quality",
+                "Links to authoritative, topically relevant external sources",
+                gemini=gem,
                 signal=f"Outbound link domains: {[l.url for l in outbound][:15]}. "
                 f"Page topic from title: {page.title}. "
                 "Do outbound links point to authoritative, topically relevant sources?",
-                fallback_meeting=len(outbound) >= 2,  # Heuristic: cites a couple of sources
-                fallback_detail=f"{len(outbound)} outbound links.",  # Fallback evidence
+                fallback_meeting=len(outbound) >= 2,
+                fallback_detail=f"{len(outbound)} outbound links.",
                 recommendation="Cite authoritative, topically relevant external sources.",
                 priority=Priority.LOW,
+                crawl_meeting=len(outbound) >= 3,
+                crawl_detail=f"{len(outbound)} outbound links.",
             )
         )
 
@@ -556,18 +592,22 @@ class OnPageAgent(BaseAgent):
             )
         )
 
-        # --- LSI / semantic coverage (Gemini topic completeness) ---
+        # --- LSI / semantic coverage (do not ask to add sections that already exist) ---
+        lsi_hits, lsi_detail = lsi_topics_present(page)
         results.append(
             await llm_scored(
-                "LSI / semantic coverage",  # Parameter name
-                "Topic completeness vs top-ranking pages",  # What to check
-                gemini=gem,  # Gemini judges topic completeness
+                "LSI / semantic coverage",
+                "Topic completeness vs top-ranking pages",
+                gemini=gem,
                 signal=f"Title: {page.title}. Headings: {page.headings.get('h2', [])[:12]}. "
+                f"Body: {page_body_sample(page)}. Already present: {lsi_detail}. "
                 "Does the page cover the subtopics a comprehensive resource on this topic would?",
-                fallback_meeting=len(page.headings.get("h2", [])) >= 4,  # Heuristic: several subsections
-                fallback_detail=f"{len(page.headings.get('h2', []))} H2 sections.",  # Fallback evidence
+                fallback_meeting=len(lsi_hits) >= 2 or len(page.headings.get("h2", [])) >= 4,
+                fallback_detail=lsi_detail,
                 recommendation="Cover missing subtopics that top-ranking pages address.",
                 priority=Priority.MEDIUM,
+                crawl_meeting=len(lsi_hits) >= 2,
+                crawl_detail=lsi_detail,
             )
         )
 
@@ -721,7 +761,7 @@ class TechnicalAgent(BaseAgent):
                 psi_ok,  # Whether PSI data is available
                 "Render-blocking resources",  # Parameter name
                 "CSS/JS deferred or async; critical CSS inlined",  # What to check
-                audit_score(psi, "render-blocking-resources"),  # 0..1 audit score (1 = good)
+                audit_score(psi, "render-blocking-resources", "render-blocking-insight"),
                 recommendation="Defer/async non-critical CSS/JS and inline critical CSS.",
             )
         )
@@ -744,24 +784,36 @@ class TechnicalAgent(BaseAgent):
             )
         )
 
-        # --- HTTP/2 or HTTP/3 ---
-        modern_proto = page.http_version in ("HTTP/2", "HTTP/3")  # Modern protocol negotiated?
-        results.append(
-            scored(
-                "HTTP/2 or HTTP/3",  # Parameter name
-                "Protocol version check",  # What to check
-                meeting=modern_proto,  # Meeting on HTTP/2 or HTTP/3
-                method=DetectionMethod.CRAWL,  # From the negotiated protocol
-                detail=f"protocol={page.http_version or 'unknown'}",  # Evidence
-                recommendation="Enable HTTP/2 (or HTTP/3) on your server/CDN.",
-                priority=Priority.LOW,
+        # --- HTTP/2 or HTTP/3 (unknown protocol is Not Measured, not a failure) ---
+        proto = (page.http_version or "").strip()
+        proto_norm = proto.upper().replace(" ", "")
+        modern_proto = proto_norm in {"HTTP/2", "HTTP/3", "H2", "H3", "2", "3"}
+        if not proto:
+            results.append(
+                not_measured(
+                    "HTTP/2 or HTTP/3",
+                    "Protocol version check",
+                    DetectionMethod.CRAWL,
+                    "protocol=unknown (client did not report HTTP version)",
+                )
             )
-        )
+        else:
+            results.append(
+                scored(
+                    "HTTP/2 or HTTP/3",
+                    "Protocol version check",
+                    meeting=modern_proto,
+                    method=DetectionMethod.CRAWL,
+                    detail=f"protocol={proto}",
+                    recommendation="Enable HTTP/2 (or HTTP/3) on your server/CDN.",
+                    priority=Priority.LOW,
+                )
+            )
 
         # --- Server response time (measured TTFB) ---
         results.append(
             scored(
-                "Server response time",  # Parameter name
+                "TTFB (our crawl)",  # Parameter name
                 "TTFB < 200ms; server-side caching",  # What to check
                 meeting=0 < page.ttfb_ms <= 200,  # Fast TTFB
                 partial=200 < page.ttfb_ms <= 800,  # Acceptable TTFB
@@ -778,7 +830,7 @@ class TechnicalAgent(BaseAgent):
                 psi_ok,  # PSI availability
                 "Image compression & format",  # Parameter name
                 "WebP/AVIF; lazy loading; explicit width/height",  # What to check
-                audit_score(psi, "uses-optimized-images"),  # Optimised-images audit score
+                audit_score(psi, "uses-optimized-images", "modern-image-formats", "image-delivery-insight"),
                 recommendation="Serve WebP/AVIF, lazy-load offscreen images and set width/height.",
             )
         )
@@ -789,7 +841,7 @@ class TechnicalAgent(BaseAgent):
                 psi_ok,  # PSI availability
                 "Third-party script impact",  # Parameter name
                 "Defer non-critical scripts",  # What to check
-                audit_score(psi, "third-party-summary"),  # Third-party impact audit score
+                audit_score(psi, "third-party-summary", "third-parties-insight"),
                 recommendation="Defer/remove non-critical third-party scripts to reduce main-thread work.",
             )
         )
@@ -839,9 +891,13 @@ class TechnicalAgent(BaseAgent):
         recommendation: str,
     ) -> ParameterResult:
         """Build a row from a PSI audit score, or Not Measured when PSI is unavailable."""
-        if not psi_ok or score is None:  # No PSI data / audit missing
+        if not psi_ok:
             return not_measured(
                 name, what, DetectionMethod.PSI, "PageSpeed Insights unavailable (no key/quota/audit)."
+            )
+        if score is None:
+            return not_measured(
+                name, what, DetectionMethod.PSI, "Metric not present in PSI payload."
             )
         # Lighthouse audit scores are 0..1; >=0.9 good, 0.5-0.9 partial, else failing
         return scored(
@@ -876,12 +932,13 @@ class CoreWebVitalsAgent(BaseAgent):
         results: list[ParameterResult] = []  # Accumulate rows
 
         if not mobile:  # PSI could not run at all (no key/quota/network)
-            # Emit Not Measured for every CWV parameter so the category is transparent, not blank
-            for name, what in self._param_catalog():  # Iterate the parameter catalog
+            # Emit Not Measured for PSI-backed rows; font loading is crawlable without PSI.
+            for name, what in self._param_catalog():
                 results.append(
                     not_measured(name, what, DetectionMethod.PSI, "PageSpeed Insights unavailable.")
                 )
-            return results  # Nothing measurable
+            results.append(self._font_loading_row(page.html))
+            return results
 
         # --- LCP (lab) <= 2.5s ---
         lcp = audit_numeric(mobile, "largest-contentful-paint")  # LCP in milliseconds
@@ -899,17 +956,30 @@ class CoreWebVitalsAgent(BaseAgent):
         ))
 
         # --- INP <= 200ms (prefer CrUX field; fall back to lab TBT proxy) ---
-        inp_field = crux_metric(mobile, "INTERACTION_TO_NEXT_PAINT").get("percentile")  # Field INP (ms)
-        inp = inp_field if isinstance(inp_field, (int, float)) else audit_numeric(mobile, "total-blocking-time")
-        results.append(self._threshold_row(
-            "INP", "<= 200ms; replaces FID", inp, 200, 500, "ms",
-            "Reduce long tasks and main-thread blocking to improve interaction responsiveness.",
-        ))
+        inp_field = crux_metric(mobile, "INTERACTION_TO_NEXT_PAINT").get("percentile")
+        if isinstance(inp_field, (int, float)):
+            inp = inp_field
+            results.append(self._threshold_row(
+                "INP", "<= 200ms; CrUX field INP", inp, 200, 500, "ms",
+                "Reduce long tasks and main-thread blocking to improve interaction responsiveness.",
+            ))
+        else:
+            inp = None
+            tbt = audit_numeric(mobile, "total-blocking-time")
+            results.append(
+                not_measured(
+                    "INP",
+                    "<= 200ms; CrUX field INP",
+                    DetectionMethod.PSI,
+                    "CrUX INP not available; lab TBT is not INP"
+                    + (f" (TBT={tbt:.0f}ms)." if isinstance(tbt, (int, float)) else "."),
+                )
+            )
 
         # --- TTFB <= 800ms (lab server-response-time) ---
         ttfb = audit_numeric(mobile, "server-response-time")  # Server response time (ms)
         results.append(self._threshold_row(
-            "TTFB", "<= 800ms; server + CDN tuning", ttfb, 800, 1800, "ms",
+            "TTFB (PageSpeed lab)", "<= 800ms; server + CDN tuning", ttfb, 800, 1800, "ms",
             "Lower TTFB with caching, a CDN and faster server responses.",
         ))
 
@@ -965,20 +1035,7 @@ class CoreWebVitalsAgent(BaseAgent):
             )
         )
 
-        # --- Font loading strategy (font-display + preload) ---
-        html_lower = page.html.lower()  # Lower-cased HTML for cheap substring checks
-        good_fonts = "font-display" in html_lower or 'rel="preload"' in html_lower  # Swap/preload present
-        results.append(
-            scored(
-                "Font loading strategy",  # Parameter name
-                "font-display: swap; preload key fonts; fallbacks",  # What to check
-                meeting=good_fonts,  # Meeting when font-display/preload is used
-                method=DetectionMethod.CRAWL,  # From markup/CSS
-                detail=f"font-display/preload present: {good_fonts}",  # Evidence
-                recommendation="Use font-display: swap, preload key fonts and define fallbacks.",
-                priority=Priority.LOW,
-            )
-        )
+        results.append(self._font_loading_row(page.html))
 
         # Populate the SEO report's Core Web Vitals panel for the UI
         self._panel = {  # Store a compact panel summary on the agent for the orchestrator to read
@@ -1000,13 +1057,27 @@ class CoreWebVitalsAgent(BaseAgent):
         return [
             ("LCP", "<= 2.5s; main image/text block is largest element"),
             ("CLS", "<= 0.1; reserve space for media/embeds"),
-            ("INP", "<= 200ms; replaces FID"),
-            ("TTFB", "<= 800ms; server + CDN tuning"),
+            ("INP", "<= 200ms; CrUX field INP"),
+            ("TTFB (PageSpeed lab)", "<= 800ms; server + CDN tuning"),
             ("Lighthouse scores", "Performance, Accessibility, Best Practices, SEO >= 90"),
             ("Field data (CrUX)", "Real-user field data; lab != real users"),
             ("Mobile vs desktop delta", "Run CWV separately for mobile and desktop"),
-            ("Font loading strategy", "font-display: swap; preload key fonts; fallbacks"),
         ]
+
+    @staticmethod
+    def _font_loading_row(html: str) -> ParameterResult:
+        """Score font-display / preload from markup; does not require PSI."""
+        html_lower = (html or "").lower()
+        good_fonts = "font-display" in html_lower or 'rel="preload"' in html_lower
+        return scored(
+            "Font loading strategy",
+            "font-display: swap; preload key fonts; fallbacks",
+            meeting=good_fonts,
+            method=DetectionMethod.CRAWL,
+            detail=f"font-display/preload present: {good_fonts}",
+            recommendation="Use font-display: swap, preload key fonts and define fallbacks.",
+            priority=Priority.LOW,
+        )
 
     @staticmethod
     def _threshold_row(
@@ -1042,6 +1113,46 @@ class CoreWebVitalsAgent(BaseAgent):
 # structured data
 # ============================================================================
 
+_VIDEO_HOSTS = ("youtube.com", "youtu.be", "vimeo.com", "wistia", "loom.com", "dailymotion")
+
+
+def _has_real_video(soup) -> bool:
+    """True only for a video tag or a known video-host iframe (not maps/chat)."""
+    if not soup:
+        return False
+    if soup.find("video"):
+        return True
+    for iframe in soup.find_all("iframe"):
+        src = (iframe.get("src") or "").lower()
+        if any(host in src for host in _VIDEO_HOSTS):
+            return True
+    return False
+
+
+_REVIEW_WIDGET_RE = re.compile(
+    r"(google reviews|healthgrades|rate.?mds|vitals\.com|webmd reviews|trustpilot|"
+    r"\b\d(?:\.\d)?\s*/\s*5\b|\b\d(?:\.\d)?\s+stars?\b|[★⭐]{3,})",
+    re.I,
+)
+_REVIEW_HOSTS = ("healthgrades.com", "ratemds.com", "trustpilot.com")
+
+
+def _has_visible_third_party_reviews(page) -> bool:
+    """True only for a review widget or third-party rating — not the word 'reviews'."""
+    if _REVIEW_WIDGET_RE.search(page.visible_text or ""):
+        return True
+    soup = page.soup
+    if not soup:
+        return False
+    if soup.find(attrs={"itemtype": re.compile(r"schema\.org/(AggregateRating|Review)", re.I)}):
+        return True
+    for iframe in soup.find_all("iframe"):
+        src = (iframe.get("src") or "").lower()
+        if any(host in src for host in _REVIEW_HOSTS):
+            return True
+    return False
+
+
 class StructuredDataAgent(BaseAgent):
     """Validates JSON-LD coverage, social cards, favicon and rich-result eligibility."""
 
@@ -1057,7 +1168,11 @@ class StructuredDataAgent(BaseAgent):
         results: list[ParameterResult] = []  # Accumulate rows
 
         # --- Schema.org JSON-LD present (any meaningful type) ---
-        core_types = {"Article", "Product", "FAQPage", "HowTo", "BreadcrumbList", "Organization", "LocalBusiness"}
+        core_types = {
+            "Article", "Product", "FAQPage", "HowTo", "BreadcrumbList",
+            "Organization", "LocalBusiness", "MedicalClinic", "MedicalWebPage",
+            "WebSite", "Person", "Physician",
+        }
         has_core = bool(types & core_types)  # Intersection with recognised core types
         results.append(
             scored(
@@ -1121,65 +1236,101 @@ class StructuredDataAgent(BaseAgent):
             )
         )
 
-        # --- Breadcrumb schema ---
-        results.append(
-            scored(
-                "Breadcrumb schema",  # Parameter name
-                "BreadcrumbList on interior pages",  # What to check
-                meeting="BreadcrumbList" in types,  # BreadcrumbList present
-                method=DetectionMethod.CRAWL,  # Parsed JSON-LD
-                detail=f"BreadcrumbList present: {'BreadcrumbList' in types}",  # Evidence
-                recommendation="Add BreadcrumbList JSON-LD to interior pages.",
-                priority=Priority.LOW,
+        # --- Breadcrumb schema (not required on the homepage) ---
+        path = urlparse(page.final_url or page.url).path.rstrip("/") or "/"
+        if path == "/" and "BreadcrumbList" not in types:
+            results.append(
+                not_applicable(
+                    "Breadcrumb schema",
+                    "BreadcrumbList on interior pages",
+                    DetectionMethod.CRAWL,
+                    "Not applicable: homepage is not an interior page; BreadcrumbList is optional here.",
+                )
             )
-        )
+        else:
+            results.append(
+                scored(
+                    "Breadcrumb schema",
+                    "BreadcrumbList on interior pages",
+                    meeting="BreadcrumbList" in types,
+                    method=DetectionMethod.CRAWL,
+                    detail=f"BreadcrumbList present: {'BreadcrumbList' in types}",
+                    recommendation="Add BreadcrumbList JSON-LD to interior pages.",
+                    priority=Priority.LOW,
+                )
+            )
 
-        # --- Sitelinks searchbox (WebSite + SearchAction) ---
-        has_searchaction = any(  # Look for a potentialAction of type SearchAction
-            self._mentions(block, "SearchAction") for block in page.jsonld
-        )
         results.append(
-            scored(
-                "Sitelinks searchbox",  # Parameter name
-                "WebSite schema with potentialAction SearchAction",  # What to check
-                meeting=("WebSite" in types) and has_searchaction,  # WebSite + SearchAction
-                method=DetectionMethod.CRAWL,  # Parsed JSON-LD
-                detail=f"WebSite={'WebSite' in types}, SearchAction={has_searchaction}",  # Evidence
-                recommendation="Add WebSite schema with a SearchAction potentialAction for a sitelinks searchbox.",
-                priority=Priority.LOW,
+            not_applicable(
+                "Sitelinks searchbox",
+                "WebSite schema with potentialAction SearchAction",
+                DetectionMethod.CRAWL,
+                "Not applicable: Google retired sitelinks searchbox rich results in November 2024.",
             )
         )
 
         # --- Review / Rating schema ---
-        has_rating = any(self._mentions(block, "AggregateRating") for block in page.jsonld)  # AggregateRating?
-        results.append(
-            scored(
-                "Review / Rating schema",  # Parameter name
-                "AggregateRating on product/service pages",  # What to check
-                meeting=has_rating,  # AggregateRating present
-                partial=("Product" not in types),  # Not a product page => rating may be N/A
-                method=DetectionMethod.CRAWL,  # Parsed JSON-LD
-                detail=f"AggregateRating present: {has_rating}",  # Evidence
-                recommendation="Add AggregateRating/Review schema to product/service pages.",
-                priority=Priority.LOW,
-                confidence=Confidence.MEDIUM,
+        has_rating = any(self._mentions(block, "AggregateRating") for block in page.jsonld)
+        has_visible_reviews = _has_visible_third_party_reviews(page)
+        if has_rating:
+            results.append(
+                scored(
+                    "Review / Rating schema",
+                    "AggregateRating only when third-party reviews exist",
+                    meeting=True,
+                    method=DetectionMethod.CRAWL,
+                    detail="AggregateRating present: True",
+                    priority=Priority.LOW,
+                    confidence=Confidence.MEDIUM,
+                )
             )
-        )
+        elif "Product" in types or has_visible_reviews:
+            results.append(
+                scored(
+                    "Review / Rating schema",
+                    "AggregateRating only when third-party reviews exist",
+                    meeting=False,
+                    method=DetectionMethod.CRAWL,
+                    detail="page has product/reviews but no AggregateRating",
+                    recommendation="Add Review schema only for genuine third-party reviews (not self-placed stars).",
+                    priority=Priority.LOW,
+                    confidence=Confidence.MEDIUM,
+                )
+            )
+        else:
+            results.append(
+                not_applicable(
+                    "Review / Rating schema",
+                    "AggregateRating only when third-party reviews exist",
+                    DetectionMethod.CRAWL,
+                    "Not applicable: no product page and no visible third-party reviews. Do not add self-serving star markup.",
+                )
+            )
 
         # --- Video schema ---
-        results.append(
-            scored(
-                "Video schema",  # Parameter name
-                "VideoObject with thumbnail, duration, uploadDate",  # What to check
-                meeting="VideoObject" in types,  # VideoObject present
-                partial=not bool(page.soup and page.soup.find(["video", "iframe"])),  # No video => N/A
-                method=DetectionMethod.CRAWL,  # Parsed JSON-LD
-                detail=f"VideoObject present: {'VideoObject' in types}",  # Evidence
-                recommendation="Add VideoObject schema (thumbnail, duration, uploadDate) for video content.",
-                priority=Priority.LOW,
-                confidence=Confidence.MEDIUM,
+        has_video = _has_real_video(page.soup)
+        if not has_video:
+            results.append(
+                not_applicable(
+                    "Video schema",
+                    "VideoObject with thumbnail, duration, uploadDate",
+                    DetectionMethod.CRAWL,
+                    "Not applicable: no video embed on this page.",
+                )
             )
-        )
+        else:
+            results.append(
+                scored(
+                    "Video schema",
+                    "VideoObject with thumbnail, duration, uploadDate",
+                    meeting="VideoObject" in types,
+                    method=DetectionMethod.CRAWL,
+                    detail=f"VideoObject present: {'VideoObject' in types}",
+                    recommendation="Add VideoObject schema (thumbnail, duration, uploadDate) for video content.",
+                    priority=Priority.LOW,
+                    confidence=Confidence.MEDIUM,
+                )
+            )
 
         return results  # All Structured Data rows
 
